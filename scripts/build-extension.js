@@ -12,6 +12,8 @@ import path from 'node:path';
  * @property {{ service_worker: string }} background
  * @property {{ js: string[], css: string[] }[]} content_scripts
  * @property {{ resources: string[] }[]} web_accessible_resources
+ * @property {Record<string, string>} icons
+ * @property {{ default_icon: Record<string, string> }} action
  */
 
 /**
@@ -68,6 +70,22 @@ function requireStringArray(value, pathName) {
 }
 
 /**
+ * @param {unknown} value
+ * @param {string} pathName
+ * @returns {Record<string, string>}
+ */
+function requireStringMap(value, pathName) {
+  if (value === undefined) return {};
+  const map = requireObject(value, pathName);
+  return Object.fromEntries(
+    Object.entries(map).map(([key, entry]) => [
+      key,
+      requireString(entry, `${pathName}.${key}`),
+    ]),
+  );
+}
+
+/**
  * Validates the parts of the manifest the build depends on and returns just
  * those parts.
  *
@@ -104,6 +122,15 @@ function validateManifestShape(value) {
         resources: requireStringArray(webAccessibleResource.resources, `${pathName}.resources`),
       };
     }),
+    icons: requireStringMap(manifest.icons, 'icons'),
+    action: {
+      default_icon: requireStringMap(
+        manifest.action === undefined
+          ? undefined
+          : requireObject(manifest.action, 'action').default_icon,
+        'action.default_icon',
+      ),
+    },
   };
 }
 
@@ -116,6 +143,8 @@ function getManifestResources(manifest) {
     manifest.background.service_worker,
     ...manifest.content_scripts.flatMap(({ js, css }) => [...js, ...css]),
     ...manifest.web_accessible_resources.flatMap(({ resources }) => resources),
+    ...Object.values(manifest.icons),
+    ...Object.values(manifest.action.default_icon),
   ])];
 }
 
