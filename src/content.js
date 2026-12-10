@@ -1,19 +1,51 @@
 (function startContentScript(global) {
   const SHEET_TAB_SELECTOR = '.docs-sheet-tab, [role="tab"]';
-  const adapter = global.SheetFinder?.createSheetsAdapter?.();
-  const overlay = adapter && global.SheetFinder?.createOverlayController?.({
+  const RELAYED_MESSAGE_TYPES = new Set(['GET_SHEETS', 'ACTIVATE_SHEET']);
+  /** Quiet period after the last tab change before the overlay reloads. */
+  const REFRESH_DEBOUNCE_MS = 800;
+
+  const sheetFinder = global.SheetFinder;
+  const adapter = sheetFinder?.createSheetsAdapter?.();
+  const overlay = adapter && sheetFinder?.createOverlayController?.({
     adapter,
-    normalize: global.SheetFinder?.contentSearch?.normalize,
-    searchSheets: global.SheetFinder?.contentSearch?.searchSheets,
+    normalize: sheetFinder?.contentSearch?.normalize,
+    searchSheets: sheetFinder?.contentSearch?.searchSheets,
   });
   const runtime = global.chrome?.runtime;
 
+  /**
+   * @param {any} error
+   * @returns {{ ok: false, code: string, message: string }}
+   */
   function errorResponse(error) {
     return {
       ok: false,
       code: error?.code || 'CONTENT_SCRIPT_ERROR',
       message: error?.message || 'Google Sheetsの画面を読み取れませんでした。',
     };
+  }
+
+  /**
+   * Answers a GET_SHEETS or ACTIVATE_SHEET request relayed by the service
+   * worker.
+   *
+   * @param {{ type: string, name?: string }} message
+   * @param {(response: object) => void} sendResponse
+   * @returns {Promise<void>}
+   */
+  async function respondToRelayedMessage(message, sendResponse) {
+    try {
+      if (message.type === 'GET_SHEETS') {
+        const { sheets, currentName } = await adapter.getSheets();
+        sendResponse({ ok: true, sheets, currentName });
+        return;
+      }
+
+      await adapter.activateSheet(message.name);
+      sendResponse({ ok: true });
+    } catch (error) {
+      sendResponse(errorResponse(error));
+    }
   }
 
   if (adapter && typeof runtime?.onMessage?.addListener === 'function') {
@@ -23,23 +55,10 @@
         return undefined;
       }
 
-      if (!['GET_SHEETS', 'ACTIVATE_SHEET'].includes(message?.type)) return undefined;
+      if (!RELAYED_MESSAGE_TYPES.has(message?.type)) return undefined;
 
-      (async () => {
-        try {
-          if (message.type === 'GET_SHEETS') {
-            const { sheets, currentName } = await adapter.getSheets();
-            sendResponse({ ok: true, sheets, currentName });
-            return;
-          }
-
-          await adapter.activateSheet(message.name);
-          sendResponse({ ok: true });
-        } catch (error) {
-          sendResponse(errorResponse(error));
-        }
-      })();
-
+      respondToRelayedMessage(message, sendResponse);
+      // Keep the channel open for the asynchronous response.
       return true;
     });
   }
@@ -53,7 +72,8 @@
     }
   }
 
-  function getSheetTabs() {
+  /** @returns {Element[]} */
+  function querySheetTabs() {
     try {
       return [...(global.document.querySelectorAll?.(SHEET_TAB_SELECTOR) || [])];
     } catch {
@@ -63,26 +83,37 @@
 
   observeCurrentSheet();
 
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
   let refreshTimer;
+  /** @type {Element[]} */
   let observedSheetTabs = [];
+  /** @type {Set<Element>} */
   let observedSheetTabSet = new Set();
+
   function scheduleSheetsRefresh() {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
       if (observedSheetTabs.length) overlay?.refresh();
-    }, 800);
+    }, REFRESH_DEBOUNCE_MS);
   }
 
+  // Watches the tabs themselves, which change attributes when the user
+  // switches sheets.
   const sheetTabObserver = new MutationObserver(() => {
     observeCurrentSheet();
     scheduleSheetsRefresh();
   });
 
+  /**
+   * Points `sheetTabObserver` at the current set of tab elements.
+   *
+   * @returns {boolean} Whether the set of tabs changed.
+   */
   function rebindSheetTabObserver() {
-    const nextTabs = getSheetTabs();
-    if (nextTabs.length === observedSheetTabs.length && nextTabs.every((tab) => observedSheetTabSet.has(tab))) {
-      return false;
-    }
+    const nextTabs = querySheetTabs();
+    const unchanged = nextTabs.length === observedSheetTabs.length &&
+      nextTabs.every((tab) => observedSheetTabSet.has(tab));
+    if (unchanged) return false;
 
     if (observedSheetTabs.length) sheetTabObserver.disconnect();
     observedSheetTabs = nextTabs;
@@ -96,6 +127,10 @@
     return true;
   }
 
+  /**
+   * @param {any} node
+   * @returns {boolean}
+   */
   function containsSheetTabCandidate(node) {
     try {
       return Boolean(node?.matches?.(SHEET_TAB_SELECTOR) || node?.querySelector?.(SHEET_TAB_SELECTOR));
@@ -104,6 +139,10 @@
     }
   }
 
+  /**
+   * @param {MutationRecord[] | undefined} mutations
+   * @returns {boolean}
+   */
   function mayChangeSheetTabs(mutations) {
     let hasChildListMutation = false;
     for (const mutation of mutations || []) {
@@ -115,6 +154,10 @@
     return hasChildListMutation && observedSheetTabs.some((tab) => tab?.isConnected === false);
   }
 
+  /**
+   * @param {any} node
+   * @returns {boolean}
+   */
   function isInsideObservedSheetTab(node) {
     try {
       if (observedSheetTabSet.has(node)) return true;
@@ -127,6 +170,7 @@
 
   rebindSheetTabObserver();
 
+  // Watches the document for tabs being added, removed, or re-rendered.
   const structureObserver = new MutationObserver((mutations) => {
     const tabsMayHaveChanged = mayChangeSheetTabs(mutations);
     const tabContentChanged = mutations?.some((mutation) =>
