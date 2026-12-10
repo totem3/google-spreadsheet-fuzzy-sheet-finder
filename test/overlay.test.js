@@ -235,7 +235,7 @@ test('should ignore result-list clicks whose target is not an element', async ()
   assert.doesNotThrow(() => results.dispatch('click', { target: {} }));
 });
 
-test('initial selection follows the sorted empty-query results', async () => {
+test('initial selection follows the previous sheet in sheet-order results', async () => {
   const documentRef = createDocument(true);
   const controller = loadController(documentRef, {
     getSheets: async () => ({

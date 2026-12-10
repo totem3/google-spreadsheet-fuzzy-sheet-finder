@@ -49,7 +49,8 @@
   }
 
   /**
-   * Returns the sheets matching `query`, best match first.
+   * Returns the sheets matching `query`, best match first. An empty query
+   * matches every sheet and keeps the sheet order.
    *
    * @param {unknown[]} sheets
    * @param {unknown} query
@@ -58,13 +59,13 @@
   function searchSheets(sheets, query) {
     const normalizedQuery = normalize(query);
 
-    return sheets
-      .flatMap((rawName, index) => {
-        const name = String(rawName);
-        const match = classifyMatch(normalize(name), normalizedQuery);
-        return match ? [{ name, index, ...match }] : [];
-      })
-      .sort(compareMatches);
+    const matches = sheets.flatMap((rawName, index) => {
+      const name = String(rawName);
+      const match = classifyMatch(normalize(name), normalizedQuery);
+      return match ? [{ name, index, ...match }] : [];
+    });
+
+    return normalizedQuery ? matches.sort(compareMatches) : matches;
   }
 
   global.SheetFinder ||= {};
