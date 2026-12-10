@@ -1,31 +1,16 @@
 (function registerOverlay(global) {
   const STYLESHEET_PATH = 'src/overlay.css';
   const DIALOG_MARKUP = `
-        <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="sheet-finder-title">
-          <div class="dialog-header">
-            <div class="heading-group">
-              <span class="brand-mark" aria-hidden="true">↗</span>
-              <div>
-                <p class="eyebrow">SHEET FINDER</p>
-                <h1 id="sheet-finder-title">シートへ移動</h1>
-              </div>
-            </div>
-            <div class="header-actions">
-              <button class="header-button refresh" type="button" aria-label="シート一覧を更新" title="更新">↻</button>
-              <button class="header-button close" type="button" aria-label="閉じる" title="閉じる">Esc</button>
-            </div>
+        <section class="dialog" role="dialog" aria-modal="true" aria-label="シートへ移動">
+          <div class="search-row">
+            <label class="search-box">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input type="search" autocomplete="off" placeholder="シート名を入力" aria-label="シート名を検索" aria-controls="sheet-finder-results">
+            </label>
+            <button class="icon-button refresh" type="button" aria-label="シート一覧を更新" title="更新">↻</button>
+            <button class="icon-button close" type="button" aria-label="閉じる" title="閉じる">Esc</button>
           </div>
-
-          <label class="search-box">
-            <span class="search-icon" aria-hidden="true">⌕</span>
-            <input type="search" autocomplete="off" placeholder="シート名を入力" aria-label="シート名を検索" aria-controls="sheet-finder-results">
-            <kbd>↑↓</kbd>
-          </label>
-
-          <div class="result-meta">
-            <p class="status" role="status" aria-live="polite"></p>
-            <span class="meta-hint">Enterで移動</span>
-          </div>
+          <p class="status" role="status" aria-live="polite"></p>
           <div id="sheet-finder-results" class="results" role="listbox" aria-label="シート検索結果"></div>
           <p class="empty" hidden></p>
         </section>`;
