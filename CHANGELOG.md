@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/totem3/google-spreadsheet-fuzzy-sheet-finder/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* add extension icon and sharpen overlay design ([#8](https://github.com/totem3/google-spreadsheet-fuzzy-sheet-finder/issues/8)) ([f119ed1](https://github.com/totem3/google-spreadsheet-fuzzy-sheet-finder/commit/f119ed11e905a4e0fea0fe9bae212f3ac080ae91))
+
 ## [0.2.0](https://github.com/totem3/google-spreadsheet-fuzzy-sheet-finder/compare/v0.1.0...v0.2.0) (2026-07-21)
 
 
