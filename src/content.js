@@ -93,7 +93,11 @@
   function scheduleSheetsRefresh() {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => {
-      if (observedSheetTabs.length) overlay?.refresh();
+      // Not forced: the adapter reopens the "All sheets" menu only when the
+      // tabs actually changed, so mutations caused by its own menu reads
+      // cannot keep refreshing an open overlay. The user's query and
+      // selection survive the update.
+      if (observedSheetTabs.length) overlay?.refresh({ preserveInput: true });
     }, REFRESH_DEBOUNCE_MS);
   }
 

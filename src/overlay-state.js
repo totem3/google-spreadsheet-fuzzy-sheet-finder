@@ -97,6 +97,30 @@
   }
 
   /**
+   * Replaces the sheet list of an open overlay while keeping what the user
+   * typed. The selection stays on the same sheet when it is still listed, and
+   * otherwise keeps its position within the new results.
+   *
+   * @param {OverlayState} state
+   * @param {SheetEntry[]} sheets
+   * @param {string | null | undefined} currentName
+   * @param {SheetEntry[]} results The new sheets filtered by `state.query`, in display order.
+   * @param {string | null | undefined} selectedName The sheet selected before the update.
+   * @returns {OverlayState}
+   */
+  function mergeSheets(state, sheets, currentName, results, selectedName) {
+    const observed = observeCurrentSheet(state, currentName);
+    const keptIndex = findSheetIndex(results, selectedName);
+    return {
+      ...observed,
+      sheets: [...sheets],
+      selectedIndex: keptIndex >= 0
+        ? keptIndex
+        : Math.min(state.selectedIndex, Math.max(0, results.length - 1)),
+    };
+  }
+
+  /**
    * @param {OverlayState} state
    * @returns {OverlayState}
    */
@@ -141,6 +165,7 @@
     close,
     createState,
     initialSelectedIndex,
+    mergeSheets,
     moveSelection,
     observeCurrentSheet,
     open,

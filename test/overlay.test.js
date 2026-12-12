@@ -414,7 +414,7 @@ test('should scroll only the latest selected row after consecutive renders', asy
   assertScrollCalls(documentRef, [selected]);
 });
 
-test('should wait for the current stylesheet and then scroll the latest selection', async () => {
+test('should wait for the shared stylesheet across reopening and then scroll the latest selection', async () => {
   const documentRef = createDocument(false);
   const controller = loadController(documentRef, {
     getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
@@ -422,16 +422,12 @@ test('should wait for the current stylesheet and then scroll the latest selectio
 
   controller.open();
   await new Promise((resolve) => setImmediate(resolve));
-  const staleStylesheet = documentRef.stylesheets[0];
   controller.close();
   controller.open();
   await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(documentRef.stylesheets.length, 1);
   const input = documentRef.dialogElements.input;
   input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
-  documentRef.flushAnimationFrames();
-  assert.equal(documentRef.scrollIntoViewCalls.length, 0);
-
-  documentRef.loadStylesheet(staleStylesheet);
   documentRef.flushAnimationFrames();
   assert.equal(documentRef.scrollIntoViewCalls.length, 0);
 
@@ -441,7 +437,7 @@ test('should wait for the current stylesheet and then scroll the latest selectio
   assertScrollCalls(documentRef, [selected]);
 });
 
-test('should ignore a stale stylesheet error and scroll after the current stylesheet errors', async () => {
+test('should scroll after the shared stylesheet errors, and only once per settle event', async () => {
   const documentRef = createDocument(false);
   const controller = loadController(documentRef, {
     getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
@@ -449,7 +445,6 @@ test('should ignore a stale stylesheet error and scroll after the current styles
 
   controller.open();
   await new Promise((resolve) => setImmediate(resolve));
-  const staleStylesheet = documentRef.stylesheets[0];
   controller.close();
   controller.open();
   await new Promise((resolve) => setImmediate(resolve));
@@ -457,8 +452,6 @@ test('should ignore a stale stylesheet error and scroll after the current styles
     key: 'ArrowDown',
     preventDefault() {},
   });
-
-  documentRef.failStylesheet(staleStylesheet);
   documentRef.flushAnimationFrames();
   assert.equal(documentRef.scrollIntoViewCalls.length, 0);
 
@@ -466,6 +459,34 @@ test('should ignore a stale stylesheet error and scroll after the current styles
   documentRef.flushAnimationFrames();
   const selected = findResultByName(documentRef, 'シート2');
   assertScrollCalls(documentRef, [selected]);
+
+  // A repeated event, e.g. after the host is re-attached, does not re-render.
+  documentRef.loadStylesheet();
+  documentRef.flushAnimationFrames();
+  assertScrollCalls(documentRef, [selected]);
+});
+
+test('should reuse the overlay DOM and scroll immediately when reopening after the stylesheet loaded', async () => {
+  const documentRef = createDocument(true);
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート2' }),
+  });
+
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const firstResults = documentRef.dialogElements['.results'];
+  const host = documentRef.body.child;
+  controller.close();
+  assert.equal(host.isConnected(), false);
+  documentRef.scrollIntoViewCalls.length = 0;
+
+  controller.open();
+  await flushAsyncWork(documentRef);
+
+  assert.equal(documentRef.body.child, host);
+  assert.equal(documentRef.dialogElements['.results'], firstResults);
+  assert.equal(documentRef.stylesheets.length, 1);
+  assertScrollCalls(documentRef, [findResultByName(documentRef, 'シート2')]);
 });
 
 test('should isolate the latest refresh render when the response is deferred', async () => {
@@ -823,6 +844,239 @@ test('should activate the selected sheet with Enter when the full list fits', as
 
   assert.deepEqual(activatedNames, ['シート2']);
   assert.equal(controller.isOpen(), false);
+});
+
+/**
+ * An adapter that reports `partial` through `onPartial` synchronously and
+ * resolves the complete list when the returned `complete` is resolved.
+ */
+function createTwoPhaseAdapter(partial, extra = {}) {
+  const complete = createDeferred();
+  const calls = [];
+  return {
+    calls,
+    complete,
+    adapter: {
+      getSheets: (options) => {
+        calls.push(options);
+        options?.onPartial?.(partial);
+        return complete.promise;
+      },
+      ...extra,
+    },
+  };
+}
+
+const resultNames = (documentRef) =>
+  documentRef.dialogElements['.results'].children.map((result) => result.dataset.name);
+const selectedName = (documentRef) =>
+  documentRef.dialogElements['.results'].children.find((result) => result.classes.has('is-selected'))?.dataset.name;
+
+test('should show the visible tabs immediately while the complete list loads', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({
+    sheets: [{ name: '売上' }, { name: '経費' }],
+    currentName: '経費',
+  });
+  const controller = loadController(documentRef, adapter);
+
+  controller.open();
+
+  // Rendered synchronously, without waiting for the adapter's promise.
+  assert.deepEqual(resultNames(documentRef), ['売上', '経費']);
+  assert.equal(selectedName(documentRef), '経費');
+  assert.equal(documentRef.dialogElements['.status'].textContent, 'シート一覧を読み込み中…');
+  assert.equal(documentRef.activeElement, documentRef.dialogElements.input);
+
+  complete.resolve({
+    sheets: [{ name: '売上' }, { name: '経費' }, { name: '非表示シート' }],
+    currentName: '経費',
+  });
+  await flushAsyncWork(documentRef);
+
+  assert.deepEqual(resultNames(documentRef), ['売上', '経費', '非表示シート']);
+  assert.equal(selectedName(documentRef), '経費');
+  assert.equal(documentRef.dialogElements['.status'].textContent, '3件のシート');
+});
+
+test('should keep the query and the selected sheet when the complete list arrives while typing', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({
+    sheets: [{ name: '経費2' }, { name: '経費3' }, { name: '売上' }],
+    currentName: '売上',
+  });
+  const controller = loadController(documentRef, adapter);
+  controller.open();
+  const input = documentRef.dialogElements.input;
+  input.value = '経費';
+  input.dispatch('input');
+  input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(selectedName(documentRef), '経費3');
+
+  // The complete list adds an exact match that sorts above the selection.
+  complete.resolve({
+    sheets: [{ name: '経費2' }, { name: '経費3' }, { name: '売上' }, { name: '経費' }],
+    currentName: '売上',
+  });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(input.value, '経費');
+  assert.deepEqual(resultNames(documentRef), ['経費', '経費2', '経費3']);
+  assert.equal(selectedName(documentRef), '経費3');
+  assert.equal(documentRef.dialogElements['.status'].textContent, '3件のシート');
+});
+
+test('should keep the first match selected when only typing before the complete list arrives', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({
+    sheets: [{ name: 'Report 2024' }, { name: 'Sales' }],
+    currentName: 'Sales',
+  });
+  const controller = loadController(documentRef, adapter);
+  controller.open();
+  const input = documentRef.dialogElements.input;
+  input.value = 'rep';
+  input.dispatch('input');
+
+  complete.resolve({
+    sheets: [{ name: 'Report 2024' }, { name: 'Sales' }, { name: 'Report' }],
+    currentName: 'Sales',
+  });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(input.value, 'rep');
+  assert.deepEqual(resultNames(documentRef), ['Report', 'Report 2024']);
+  // What was highlighted stays highlighted, so Enter does what the user saw.
+  assert.equal(selectedName(documentRef), 'Report 2024');
+});
+
+test('should select a previous sheet that only the complete list contains when nothing was touched', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({
+    sheets: [{ name: '現在' }, { name: 'その他' }],
+    currentName: '現在',
+  });
+  const controller = loadController(documentRef, adapter);
+  controller.observeCurrentSheet('前回');
+  controller.observeCurrentSheet('現在');
+  controller.open();
+  assert.equal(selectedName(documentRef), '現在');
+
+  complete.resolve({
+    sheets: [{ name: '現在' }, { name: 'その他' }, { name: '前回' }],
+    currentName: '現在',
+  });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(selectedName(documentRef), '前回');
+  const current = findResultByName(documentRef, '現在');
+  assert.equal(current.classes.has('is-current'), true);
+});
+
+test('should activate a sheet from the visible tabs while the complete list is loading', async () => {
+  const documentRef = createDocument(true);
+  const activatedNames = [];
+  const { adapter, complete } = createTwoPhaseAdapter(
+    { sheets: [{ name: 'A' }, { name: 'B' }], currentName: 'A' },
+    { activateSheet: async (name) => { activatedNames.push(name); } },
+  );
+  const controller = loadController(documentRef, adapter);
+  controller.open();
+  const input = documentRef.dialogElements.input;
+
+  input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+  input.dispatch('keydown', { key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {} });
+  await flushAsyncWork(documentRef);
+  complete.resolve({ sheets: [{ name: 'A' }, { name: 'B' }, { name: 'C' }], currentName: 'A' });
+  await flushAsyncWork(documentRef);
+
+  assert.deepEqual(activatedNames, ['B']);
+  assert.equal(controller.isOpen(), false);
+});
+
+test('should not let the complete list overwrite a pending activation status', async () => {
+  const documentRef = createDocument(true);
+  const activation = createDeferred();
+  const { adapter, complete } = createTwoPhaseAdapter(
+    { sheets: [{ name: 'A' }, { name: 'B' }], currentName: 'A' },
+    { activateSheet: () => activation.promise },
+  );
+  const controller = loadController(documentRef, adapter);
+  controller.open();
+
+  documentRef.dialogElements.input.dispatch('keydown', {
+    key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {},
+  });
+  complete.resolve({ sheets: [{ name: 'A' }, { name: 'B' }, { name: 'C' }], currentName: 'A' });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(documentRef.dialogElements['.status'].textContent, '移動中…');
+  assert.deepEqual(resultNames(documentRef), ['A', 'B', 'C']);
+
+  activation.reject(new Error('移動失敗'));
+  await flushAsyncWork(documentRef);
+  assert.equal(documentRef.dialogElements['.status'].textContent, '移動失敗');
+});
+
+test('should ignore a partial list from a request superseded by closing the overlay', async () => {
+  const documentRef = createDocument(true);
+  let onPartial;
+  const controller = loadController(documentRef, {
+    getSheets: (options) => {
+      onPartial = options.onPartial;
+      return new Promise(() => {});
+    },
+  });
+  controller.open();
+  controller.close();
+
+  assert.doesNotThrow(() => onPartial({ sheets: [{ name: '古い' }], currentName: '古い' }));
+  assert.equal(controller.isOpen(), false);
+});
+
+test('should force a fresh read from the refresh button but not from opening', async () => {
+  const documentRef = createDocument(true);
+  const requests = [];
+  const controller = loadController(documentRef, {
+    getSheets: async (options) => {
+      requests.push(Boolean(options?.force));
+      return { sheets: [{ name: 'A' }], currentName: 'A' };
+    },
+  });
+
+  controller.open();
+  await flushAsyncWork(documentRef);
+  documentRef.dialogElements['.refresh'].dispatch('click');
+  await flushAsyncWork(documentRef);
+  await controller.refresh();
+
+  assert.deepEqual(requests, [false, true, false]);
+});
+
+test('should keep the query and selection on an automatic refresh', async () => {
+  const documentRef = createDocument(true);
+  const responses = [
+    { sheets: [{ name: '経費1' }, { name: '経費2' }, { name: '売上' }], currentName: '売上' },
+    { sheets: [{ name: '経費0' }, { name: '経費1' }, { name: '経費2' }, { name: '売上' }], currentName: '売上' },
+  ];
+  let responseIndex = 0;
+  const controller = loadController(documentRef, {
+    getSheets: async () => responses[responseIndex++],
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const input = documentRef.dialogElements.input;
+  input.value = '経費';
+  input.dispatch('input');
+  input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(selectedName(documentRef), '経費2');
+
+  await controller.refresh({ preserveInput: true });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(input.value, '経費');
+  assert.deepEqual(resultNames(documentRef), ['経費0', '経費1', '経費2']);
+  assert.equal(selectedName(documentRef), '経費2');
 });
 
 test('should close the overlay with Escape after automatic scrolling', async () => {

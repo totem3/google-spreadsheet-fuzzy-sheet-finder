@@ -128,3 +128,34 @@ test('does not commit a selection while an IME is composing', () => {
   assert.equal(shouldCommitSelection({ isComposing: false, keyCode: 229 }), false);
   assert.equal(shouldCommitSelection({ isComposing: false, keyCode: 13 }), true);
 });
+
+test('merging a more complete list keeps the query and follows the selected sheet', () => {
+  const { createState, mergeSheets } = loadOverlayState();
+  const state = {
+    ...createState(),
+    open: true,
+    sheets: sheets.slice(0, 2),
+    currentName: '経費',
+    query: '売上',
+    selectedIndex: 1,
+  };
+  const merged = [{ name: '売' }, ...sheets];
+  const results = [{ name: '売' }, { name: '売上' }, { name: '売上サマリー' }];
+
+  const next = mergeSheets(state, merged, '経費', results, '売上サマリー');
+
+  assert.equal(next.query, '売上');
+  assert.equal(next.selectedIndex, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(next.sheets)), merged);
+  assert.equal(next.open, true);
+});
+
+test('merging keeps the selection position when the selected sheet disappeared', () => {
+  const { createState, mergeSheets } = loadOverlayState();
+  const state = { ...createState(), open: true, sheets, query: '売', selectedIndex: 1 };
+
+  const next = mergeSheets(state, [{ name: '売上' }], null, [{ name: '売上' }], '売上サマリー');
+
+  assert.equal(next.selectedIndex, 0);
+  assert.equal(next.query, '売');
+});

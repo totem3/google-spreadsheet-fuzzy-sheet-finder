@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-function loadAdapter() {
+function loadAdapter({ requestAnimationFrame } = {}) {
   const source = fs.readFileSync(new URL('../src/sheets-adapter.js', import.meta.url), 'utf8');
   const context = {
     setTimeout,
     clearTimeout,
-    KeyboardEvent: class {},
+    requestAnimationFrame,
+    KeyboardEvent: class {
+      constructor(type, init) { Object.assign(this, init, { type }); }
+    },
     MouseEvent: class {
       constructor(type) { this.type = type; }
     },
@@ -36,7 +39,7 @@ test('uses the visible sheet name instead of a numbered aria label', async () =>
   const tab = createElement({ ariaLabel: '4信用リスク', textContent: '信用リスク' });
   const documentRef = {
     defaultView: { getComputedStyle: () => ({}) },
-    querySelectorAll: (selector) => selector === '.docs-sheet-tab' ? [tab] : [],
+    querySelectorAll: (selector) => selector.startsWith('.docs-sheet-tab') ? [tab] : [],
     querySelector: () => null,
   };
 
@@ -175,4 +178,335 @@ test('reports a stable code when the requested sheet cannot be found', async () 
     adapter.activateSheet('missing'),
     (error) => error.code === 'SHEET_NOT_FOUND' && /missing/.test(error.message),
   );
+});
+
+const fastFrames = { requestAnimationFrame: (callback) => setTimeout(callback, 0) };
+
+/**
+ * A Google Sheets document stand-in with a tab strip and an "All sheets" menu.
+ * `menuDelayPolls` hides the menu items for that many reads after opening;
+ * `Infinity` means the menu never renders.
+ */
+function createSheetsDocument({ tabs, menu, current = null, menuDelayPolls = 0, escapeCloses = false }) {
+  const stats = { controlClicks: 0, menuQueries: 0, tabQueries: 0, visibilityChecks: 0 };
+  const page = { tabs: [...tabs], menu: [...menu], menuOpen: false, readsSinceOpen: 0, log: [] };
+  const documentRef = {
+    defaultView: { getComputedStyle: () => ({}) },
+    dispatchEvent: (event) => {
+      if (escapeCloses && event.key === 'Escape') page.menuOpen = false;
+      return true;
+    },
+  };
+  const createNode = (text, onActivate) => ({
+    ownerDocument: documentRef,
+    textContent: text,
+    get offsetParent() { return page.menuOpen || !onActivate ? {} : null; },
+    getClientRects: () => {
+      stats.visibilityChecks += 1;
+      return page.menuOpen || !onActivate ? [{}] : [];
+    },
+    getAttribute: () => null,
+    click() {},
+    dispatchEvent: (event) => {
+      if (event.type === 'mousedown') onActivate?.(text);
+      return true;
+    },
+  });
+  const tabNodes = new Map();
+  const tabNode = (name) => {
+    if (!tabNodes.has(name)) tabNodes.set(name, createNode(name));
+    return tabNodes.get(name);
+  };
+  const menuNodes = new Map();
+  const menuNode = (name) => {
+    if (!menuNodes.has(name)) {
+      menuNodes.set(name, createNode(name, (activated) => {
+        page.activated = activated;
+        page.log.push(`activate:${activated}`);
+        page.menuOpen = false;
+      }));
+    }
+    return menuNodes.get(name);
+  };
+  const control = {
+    ...createNode(''),
+    click: () => {
+      stats.controlClicks += 1;
+      page.menuOpen = !page.menuOpen;
+      page.log.push(page.menuOpen ? 'open' : 'close');
+      page.readsSinceOpen = 0;
+    },
+  };
+  documentRef.querySelector = (selector) => {
+    if (selector.includes('All sheets')) return control;
+    if (selector.includes('aria-selected') && current) return tabNode(current);
+    return null;
+  };
+  documentRef.querySelectorAll = (selector) => {
+    if (selector.includes('docs-sheet-tab')) {
+      stats.tabQueries += 1;
+      return page.tabs.map(tabNode);
+    }
+    if (selector.includes('menuitem')) {
+      stats.menuQueries += 1;
+      if (!page.menuOpen) return [];
+      page.readsSinceOpen += 1;
+      return page.readsSinceOpen > menuDelayPolls ? page.menu.map(menuNode) : [];
+    }
+    return [];
+  };
+  return { documentRef, page, stats };
+}
+
+// Array.from returns an array of this realm, which deepEqual can compare.
+const names = (response) => Array.from(response.sheets, (sheet) => sheet.name);
+
+test('reports visible tabs before reading the all-sheets menu, then merges menu-only sheets', async () => {
+  const { documentRef, stats } = createSheetsDocument({
+    tabs: ['A', 'B'],
+    menu: ['A', 'B', '非表示'],
+    current: 'B',
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  const partials = [];
+
+  const full = await adapter.getSheets({
+    onPartial: (partial) => {
+      partials.push({ ...partial, controlClicksSoFar: stats.controlClicks });
+    },
+  });
+
+  assert.equal(partials.length, 1);
+  assert.deepEqual(names(partials[0]), ['A', 'B']);
+  assert.equal(partials[0].currentName, 'B');
+  assert.equal(partials[0].controlClicksSoFar, 0);
+  assert.deepEqual(names(full), ['A', 'B', '非表示']);
+  assert.equal(full.currentName, 'B');
+});
+
+test('reuses the menu contents while the tab strip is unchanged', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A', 'B'],
+    menu: ['A', 'B', '非表示'],
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  await adapter.getSheets();
+  const clicksAfterFirstRead = stats.controlClicks;
+  const menuQueriesAfterFirstRead = stats.menuQueries;
+  let partialCalls = 0;
+
+  const cached = await adapter.getSheets({ onPartial: () => { partialCalls += 1; } });
+
+  assert.deepEqual(names(cached), ['A', 'B', '非表示']);
+  assert.equal(stats.controlClicks, clicksAfterFirstRead);
+  assert.equal(stats.menuQueries, menuQueriesAfterFirstRead);
+  assert.equal(partialCalls, 0);
+
+  // Renaming a tab changes the tab strip and invalidates the cache.
+  page.tabs = ['A2', 'B'];
+  page.menu = ['A2', 'B', '非表示'];
+  const renamed = await adapter.getSheets();
+  assert.ok(stats.controlClicks > clicksAfterFirstRead);
+  assert.deepEqual(names(renamed), ['A2', 'B', '非表示']);
+});
+
+test('invalidates the menu cache when a sheet is hidden, shown, added, or reordered', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A', 'B'],
+    menu: ['A', 'B', 'C'],
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  await adapter.getSheets();
+
+  for (const [tabs, menu] of [
+    [['A'], ['A', 'B', 'C']],
+    [['A', 'B', 'C'], ['A', 'B', 'C']],
+    [['A', 'B', 'C', 'D'], ['A', 'B', 'C', 'D']],
+    [['B', 'A', 'C', 'D'], ['B', 'A', 'C', 'D']],
+  ]) {
+    const clicksBefore = stats.controlClicks;
+    page.tabs = tabs;
+    page.menu = menu;
+    const response = await adapter.getSheets();
+    assert.ok(stats.controlClicks > clicksBefore, `menu was not reread for tabs ${tabs}`);
+    assert.deepEqual(names(response), [...tabs, ...menu.filter((name) => !tabs.includes(name))]);
+  }
+});
+
+test('force bypasses the menu cache', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  await adapter.getSheets();
+  page.menu = ['A', '非表示', '別の非表示'];
+  const clicksBefore = stats.controlClicks;
+
+  const response = await adapter.getSheets({ force: true });
+
+  assert.ok(stats.controlClicks > clicksBefore);
+  assert.deepEqual(names(response), ['A', '非表示', '別の非表示']);
+});
+
+test('reads a synchronously rendered menu without a fixed delay and closes it without rescanning', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  const startedAt = performance.now();
+
+  const response = await adapter.getSheets();
+
+  assert.ok(performance.now() - startedAt < 100, 'menu read waited for a fixed delay');
+  assert.deepEqual(names(response), ['A', '非表示']);
+  // One read right after opening and one confirming the items settled. The
+  // close check uses one item's visibility instead of reading the menu again.
+  assert.equal(stats.menuQueries, 2);
+  // Escape is ignored by this stand-in, so the control toggles the menu closed.
+  assert.equal(stats.controlClicks, 2);
+  assert.equal(page.menuOpen, false);
+});
+
+test('does not toggle the menu again when Escape already closed it', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    escapeCloses: true,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  await adapter.getSheets();
+
+  assert.equal(stats.controlClicks, 1);
+  assert.equal(page.menuOpen, false);
+});
+
+test('polls until a slowly rendered menu appears', async () => {
+  const { documentRef, stats } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    menuDelayPolls: 2,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  const response = await adapter.getSheets();
+
+  assert.deepEqual(names(response), ['A', '非表示']);
+  assert.equal(stats.menuQueries, 4);
+});
+
+test('gives up on a menu that never renders after the old fixed delay and retries next time', async () => {
+  const { documentRef, stats } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    menuDelayPolls: Infinity,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  const startedAt = performance.now();
+
+  const response = await adapter.getSheets();
+  const elapsed = performance.now() - startedAt;
+
+  assert.deepEqual(names(response), ['A']);
+  assert.ok(elapsed >= 100, `gave up after only ${elapsed}ms`);
+  assert.ok(elapsed < 400, `waited ${elapsed}ms for the menu`);
+  const clicksAfterFirstRead = stats.controlClicks;
+  await adapter.getSheets();
+  assert.ok(stats.controlClicks > clicksAfterFirstRead, 'an empty menu read was cached');
+});
+
+test('scans the tab strip once per request and checks each element once', async () => {
+  const { documentRef, stats } = createSheetsDocument({ tabs: ['A', 'B'], menu: ['A', 'B'] });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  await adapter.getSheets();
+  stats.tabQueries = 0;
+  stats.visibilityChecks = 0;
+
+  await adapter.getSheets();
+
+  assert.equal(stats.tabQueries, 1);
+  // Two tabs; the cached response needs no menu reads.
+  assert.equal(stats.visibilityChecks, 2);
+});
+
+test('de-duplicates elements before checking their visibility', async () => {
+  let visibilityChecks = 0;
+  const tab = {
+    ...createElement({ ariaLabel: 'A', textContent: 'A' }),
+    getClientRects: () => { visibilityChecks += 1; return [{}]; },
+    matches: (selector) => selector === '.docs-sheet-tab' || selector === '[role="tab"][aria-label]',
+  };
+  const documentRef = {
+    defaultView: { getComputedStyle: () => ({}) },
+    querySelectorAll: (selector) => selector.includes('docs-sheet-tab') ? [tab, tab] : [],
+    querySelector: () => null,
+  };
+
+  const response = await loadAdapter()(documentRef).getSheets();
+
+  assert.deepEqual(names(response), ['A']);
+  assert.equal(visibilityChecks, 1);
+});
+
+test('keeps the selector priority order when combining selector passes', async () => {
+  const byRole = { ...createElement({ textContent: 'Role tab' }), matches: (selector) => selector.startsWith('[role') };
+  const byClass = { ...createElement({ textContent: 'Class tab' }), matches: (selector) => selector === '.docs-sheet-tab' };
+  const selectors = [];
+  const documentRef = {
+    defaultView: { getComputedStyle: () => ({}) },
+    // Document order puts the role-only tab first.
+    querySelectorAll: (selector) => {
+      selectors.push(selector);
+      return selector.includes('docs-sheet-tab') ? [byRole, byClass] : [];
+    },
+    querySelector: () => null,
+  };
+
+  const response = await loadAdapter()(documentRef).getSheets();
+
+  assert.deepEqual(names(response), ['Class tab', 'Role tab']);
+  assert.equal(selectors.filter((selector) => selector.includes('docs-sheet-tab')).length, 1);
+});
+
+test('skips hidden menu containers without checking each of their items', async () => {
+  const documentRef = { defaultView: { getComputedStyle: () => ({}) }, dispatchEvent: () => true };
+  let itemChecks = 0;
+  const hiddenMenu = { ownerDocument: documentRef, offsetParent: null, getClientRects: () => [] };
+  const shownMenu = { ownerDocument: documentRef, offsetParent: {}, getClientRects: () => [{}] };
+  const item = (text, container) => ({
+    ...createElement({ textContent: text }),
+    closest: () => container,
+    getClientRects: () => { itemChecks += 1; return [{}]; },
+  });
+  const menuBarItems = Array.from({ length: 50 }, (_, index) => item(`メニュー${index}`, hiddenMenu));
+  const sheetItems = [item('A', shownMenu), item('非表示', shownMenu)];
+  const control = createElement({ textContent: '' });
+  documentRef.querySelector = (selector) => selector.includes('All sheets') ? control : null;
+  documentRef.querySelectorAll = (selector) => selector.includes('menuitem') ? [...menuBarItems, ...sheetItems] : [];
+
+  const response = await loadAdapter(fastFrames)(documentRef).getSheets();
+
+  assert.deepEqual(names(response), ['A', '非表示']);
+  // Two reads of the two items in the shown menu, plus the close probe.
+  assert.equal(itemChecks, 5);
+});
+
+test('activating a sheet waits for a menu read in progress', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    menuDelayPolls: 1,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  const listing = adapter.getSheets();
+  const activation = adapter.activateSheet('非表示');
+  const [response] = await Promise.all([listing, activation]);
+
+  assert.deepEqual(names(response), ['A', '非表示']);
+  // The listing opens and closes the menu before the activation opens it.
+  assert.deepEqual(page.log, ['open', 'close', 'open', 'activate:非表示']);
+  assert.equal(page.menuOpen, false);
 });
