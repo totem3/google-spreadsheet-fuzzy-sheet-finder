@@ -372,7 +372,14 @@ test('should refresh the overlay for each sheet-tab mutation path while tabs rem
       createSheetsAdapter: () => ({ getCurrentSheetName: () => 'A' }),
       createOverlayController: () => ({
         observeCurrentSheet() {},
-        refresh: () => { refreshCalls += 1; },
+        refresh: (options) => {
+          refreshCalls += 1;
+          // Automatic refreshes must neither force a menu read (which would
+          // let the menu's own DOM changes trigger the next refresh) nor reset
+          // what the user typed.
+          assert.equal(options?.force, undefined);
+          assert.equal(options?.preserveInput, true);
+        },
       }),
     },
     MutationObserver: harness.Observer,
