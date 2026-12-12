@@ -246,7 +246,8 @@
    * @property {() => void} hide Makes every menu container in the document
    *   transparent, including ones added since the last call.
    * @property {() => Promise<void>} restore Waits, up to a bound, until the
-   *   hidden containers are closed, then puts their inline opacity back.
+   *   containers that opened after `markOpening` are closed, then puts the
+   *   inline opacity of every hidden container back.
    * @property {() => void} markOpening Remembers which hidden containers are
    *   already shown, right before the adapter opens a menu.
    * @property {() => any} findOpened A hidden container that is shown now but
@@ -313,7 +314,12 @@
       try {
         const deadline = now() + MENU_CLOSE_TIMEOUT_MS;
         for (;;) {
-          const stillOpen = [...hidden.keys()].some(isShown);
+          // Only menus opened by the adapter are waited for. A menu that was
+          // already open before the click is not ours to close, and waiting
+          // for it would only hold the restore back for the full timeout.
+          // When nothing is waited for, this runs synchronously up to
+          // `restoreNow`, in the same task as the close.
+          const stillOpen = findOpened() !== null;
           const remaining = deadline - now();
           if (!stillOpen || remaining <= 0) break;
           // Also covers a container that the closing menu added late.
@@ -342,28 +348,79 @@
   }
 
   /**
-   * Polls, once per frame, until the visible menu items stop changing or the
-   * timeout passes. The first check runs synchronously after the menu opened.
+   * Reads the menu that was just opened.
+   *
+   * Common path: Google Sheets builds the menu synchronously in the click
+   * handler. The first read then runs in the same task as the click and, when
+   * `isComplete` accepts it, the items are returned synchronously, so that the
+   * caller closes the menu in that same task and no frame with the menu open
+   * is ever painted. Hiding by opacity alone was not enough to prevent the
+   * flicker on real pages.
+   *
+   * Only a menu that is empty or incomplete on the first read is polled, once
+   * per frame, until `isDone` accepts it, its item count is stable across two
+   * reads, or the timeout passes. Menu containers stay transparent while
+   * polling, as a second layer against the menu being shown.
    *
    * @param {any} documentRef
+   * @param {MenuHider} hider Hides menu containers before each read. Reads
+   *   after the first run in animation frame callbacks, which come before the
+   *   frame is painted.
+   * @param {(items: any[]) => boolean} isComplete Accepts the synchronous first
+   *   read. Must only return true for items known to be the whole menu, or to
+   *   hold everything the caller needs.
    * @param {(items: any[]) => boolean} [isDone] Ends polling early when true.
-   * @param {MenuHider} [hider] Hides menu containers before each check. The
-   *   checks after the first run in animation frame callbacks, which come
-   *   before the frame is painted, so a newly rendered menu is never shown.
-   * @returns {Promise<any[]>} The last visible menu items read.
+   * @returns {any[] | Promise<any[]>} The items, synchronously when the first
+   *   read is accepted; otherwise a promise of the last items read.
    */
-  async function waitForMenuItems(documentRef, isDone, hider) {
+  function readOpenedMenu(documentRef, hider, isComplete, isDone) {
+    hider.hide();
+    const items = getVisibleMenuItems(documentRef);
+    if (items.length && isComplete(items)) return items;
+    return pollMenuItems(documentRef, hider, items.length, isDone);
+  }
+
+  /**
+   * @param {any} documentRef
+   * @param {MenuHider} hider
+   * @param {number} previousCount Item count of the synchronous first read.
+   * @param {(items: any[]) => boolean} [isDone]
+   * @returns {Promise<any[]>}
+   */
+  async function pollMenuItems(documentRef, hider, previousCount, isDone) {
     const deadline = now() + MENU_OPEN_TIMEOUT_MS;
-    let previousCount = -1;
     for (;;) {
-      hider?.hide();
+      await nextFrame(Math.min(FRAME_FALLBACK_MS, Math.max(0, deadline - now())));
+      hider.hide();
       const items = getVisibleMenuItems(documentRef);
       if (items.length && (items.length === previousCount || isDone?.(items))) return items;
-      const remaining = deadline - now();
-      if (remaining <= 0) return items;
+      if (deadline - now() <= 0) return items;
       previousCount = items.length;
-      await nextFrame(Math.min(FRAME_FALLBACK_MS, remaining));
     }
+  }
+
+  /**
+   * Whether a synchronous first read of the "All sheets" menu can be trusted
+   * to be the whole menu: its names must cover every visible tab. Sheets
+   * lists sheets in tab order with hidden ones interleaved, so a menu cut
+   * short anywhere before the last visible tab fails this check (which also
+   * implies at least as many items as visible tabs). A label mismatch between
+   * tabs and menu items only falls back to polling, never to a wrong result.
+   *
+   * Residual risk: a menu rendered in stages whose first stage already covers
+   * every visible tab (for example, hidden sheets appended after the last
+   * visible one in a later task) would be read incompletely and cached until
+   * the tab strip changes or the list is refreshed with `force`.
+   *
+   * @param {SheetName[]} menuNames
+   * @param {SheetName[]} visibleNames
+   * @returns {boolean}
+   */
+  function coversVisibleTabs(menuNames, visibleNames) {
+    // Without known tabs there is nothing to check against; poll instead.
+    if (!visibleNames.length) return false;
+    const menuKeys = new Set(menuNames.map((item) => item.key));
+    return visibleNames.every((item) => menuKeys.has(item.key));
   }
 
   /**
@@ -424,10 +481,16 @@
    * Lists the sheets in the "All sheets" menu, which also covers sheets whose
    * tabs are hidden or scrolled out of view.
    *
+   * When the menu is complete on the read right after the click, the click,
+   * the read, and the close all happen in one task without an `await`, so the
+   * menu is never painted.
+   *
    * @param {any} documentRef
+   * @param {SheetName[]} visibleNames The visible tabs, used to judge whether
+   *   the synchronous first read is the whole menu.
    * @returns {Promise<SheetName[]>}
    */
-  async function readAllSheetsMenu(documentRef) {
+  async function readAllSheetsMenu(documentRef, visibleNames) {
     const control = findAllSheetsControl(documentRef);
     if (!control) return [];
 
@@ -436,7 +499,13 @@
     let items = [];
     try {
       openMenuHidden(control, hider);
-      items = await waitForMenuItems(documentRef, undefined, hider);
+      const read = readOpenedMenu(
+        documentRef,
+        hider,
+        (candidates) => coversVisibleTabs(uniqueNames(candidates, true), visibleNames),
+      );
+      // No `await` on the synchronous path: see `readOpenedMenu`.
+      items = Array.isArray(read) ? read : await read;
       return uniqueNames(items, true);
     } finally {
       try {
@@ -550,7 +619,7 @@
       const menuNames = await runMenuTask(async () => {
         // A read queued behind another one may find a fresh cache.
         if (!force && menuCache?.signature === signature) return menuCache.menuNames;
-        const names = await readAllSheetsMenu(documentRef);
+        const names = await readAllSheetsMenu(documentRef, visibleNames);
         // An empty read (no control, or the menu did not open in time) is not
         // cached, so that the next request tries again.
         if (names.length) menuCache = { signature, menuNames: names };
@@ -588,11 +657,12 @@
             // The polled items are visible already; match on labels only.
             const findItem = (/** @type {any[]} */ candidates) =>
               candidates.find((element) => normalize(getLabel(element)) === key);
-            items = await waitForMenuItems(
-              documentRef,
-              (candidates) => Boolean(findItem(candidates)),
-              hider,
-            );
+            const hasItem = (/** @type {any[]} */ candidates) => Boolean(findItem(candidates));
+            const read = readOpenedMenu(documentRef, hider, hasItem, hasItem);
+            // When the item is there on the first read, the click, the item
+            // activation, and the restore (when Sheets closes the menu
+            // synchronously) all run in one task, with no frame in between.
+            items = Array.isArray(read) ? read : await read;
             const menuItem = findItem(items);
             if (menuItem) {
               clickLikeUser(menuItem, documentRef);

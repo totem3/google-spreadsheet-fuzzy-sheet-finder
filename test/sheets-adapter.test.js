@@ -196,6 +196,8 @@ function createSheetsDocument({
   closeDelayMs = 0,
   lateContainerAfterPolls = Infinity,
   failMenuRead = false,
+  menuStages = null,
+  menuBarOpen = false,
 }) {
   const stats = { controlClicks: 0, menuQueries: 0, tabQueries: 0, visibilityChecks: 0 };
   const page = {
@@ -225,7 +227,7 @@ function createSheetsDocument({
   // The "All sheets" menu, and a menu-bar menu that Sheets keeps hidden in the
   // document with an inline opacity of its own.
   const sheetsMenu = container('sheets', () => page.menuOpen);
-  const menuBarMenu = container('menubar', () => false, { opacity: '0.5' });
+  const menuBarMenu = container('menubar', () => menuBarOpen, { opacity: '0.5' });
   // A container that Sheets adds only after the menu has been open for a while.
   const lateMenu = container('late', () => page.menuOpen);
   page.containers = [sheetsMenu, menuBarMenu];
@@ -309,6 +311,10 @@ function createSheetsDocument({
       if (failMenuRead) throw new Error('menu read failed');
       if (page.readsSinceOpen >= lateContainerAfterPolls && !page.containers.includes(lateMenu)) {
         page.containers.push(lateMenu);
+      }
+      if (menuStages) {
+        // The menu rendered in stages: read N sees stage N, the last stage stays.
+        return menuStages[Math.min(page.readsSinceOpen, menuStages.length) - 1].map(menuNode);
       }
       return page.readsSinceOpen > menuDelayPolls ? page.menu.map(menuNode) : [];
     }
@@ -434,9 +440,10 @@ test('reads a synchronously rendered menu without a fixed delay and closes it wi
 
   assert.ok(performance.now() - startedAt < 100, 'menu read waited for a fixed delay');
   assert.deepEqual(names(response), ['A', '非表示']);
-  // One read right after opening and one confirming the items settled. The
-  // close check uses one item's visibility instead of reading the menu again.
-  assert.equal(stats.menuQueries, 2);
+  // The read right after opening covers the visible tab, so it is accepted
+  // without a confirming read. The close check uses one item's visibility
+  // instead of reading the menu again.
+  assert.equal(stats.menuQueries, 1);
   // Escape is ignored by this stand-in, so the control toggles the menu closed.
   assert.equal(stats.controlClicks, 2);
   assert.equal(page.menuOpen, false);
@@ -718,4 +725,98 @@ test('does not touch menu opacity on a cache hit', async () => {
   await adapter.getSheets();
 
   assert.equal(sheetsMenu.style.opacity, '0.8');
+});
+
+/** Animation frames that are logged in the page log, so tests can see whether one ran. */
+const loggedFrames = (page) => ({
+  requestAnimationFrame: (callback) => {
+    page.log.push('frame');
+    setTimeout(callback, 0);
+  },
+});
+
+test('reads and closes a synchronously rendered menu in the same task as the click', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A', 'B'],
+    menu: ['A', '非表示', 'B'],
+  });
+  const adapter = loadAdapter(loggedFrames(page))(documentRef);
+
+  const response = await adapter.getSheets({ onPartial: () => {} });
+
+  assert.deepEqual(names(response), ['A', 'B', '非表示']);
+  // Frames run before the click (the partial list is painted first), but none
+  // between opening and closing the menu, nor while restoring it.
+  assert.ok(page.log.indexOf('frame') < page.log.indexOf('open'));
+  assert.deepEqual(page.log.slice(page.log.indexOf('open')), ['open', 'close']);
+  assert.equal(stats.menuQueries, 1);
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('activates a menu-only sheet in the same task as opening the menu', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+  });
+  const adapter = loadAdapter(loggedFrames(page))(documentRef);
+
+  await adapter.activateSheet('非表示');
+
+  assert.equal(page.activated, '非表示');
+  assert.deepEqual(page.log, ['open', 'activate:非表示']);
+  assert.equal(stats.menuQueries, 1);
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('keeps polling when the first read has fewer items than the visible tabs', async () => {
+  const { documentRef, page, stats } = createSheetsDocument({
+    tabs: ['A', 'B', 'C'],
+    menu: [],
+    menuStages: [['A'], ['A', 'B', 'C', '非表示']],
+  });
+  const adapter = loadAdapter(loggedFrames(page))(documentRef);
+
+  const response = await adapter.getSheets();
+
+  assert.deepEqual(names(response), ['A', 'B', 'C', '非表示']);
+  // The synchronous read, one read seeing a new count, one confirming it.
+  assert.equal(stats.menuQueries, 3);
+  assert.ok(page.log.includes('frame'));
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('keeps polling when the first read misses a visible tab despite matching the tab count', async () => {
+  const { documentRef, stats } = createSheetsDocument({
+    tabs: ['A', 'B'],
+    menu: [],
+    menuStages: [['A', '非表示'], ['A', '非表示', 'B']],
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  const response = await adapter.getSheets();
+
+  assert.deepEqual(names(response), ['A', 'B', '非表示']);
+  assert.equal(stats.menuQueries, 3);
+});
+
+test('restores without waiting for a menu that was already open before the click', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    escapeCloses: true,
+    menuBarOpen: true,
+  });
+  const adapter = loadAdapter(loggedFrames(page))(documentRef);
+  const startedAt = performance.now();
+
+  const response = await adapter.getSheets();
+
+  assert.ok(performance.now() - startedAt < 60, 'restore waited for the menu that was already open');
+  assert.deepEqual(names(response), ['A', '非表示']);
+  assert.deepEqual(page.log, ['open']);
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
 });
