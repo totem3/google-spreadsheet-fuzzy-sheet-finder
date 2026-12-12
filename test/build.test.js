@@ -23,6 +23,8 @@ function getManifestResources(manifest) {
       ...(contentScript.css || []),
     ]),
     ...manifest.web_accessible_resources.flatMap(({ resources }) => resources),
+    ...Object.values(manifest.icons || {}),
+    ...Object.values(manifest.action?.default_icon || {}),
   ];
 }
 
@@ -51,6 +53,31 @@ test('should build an unpacked extension with every manifest resource', (t) => {
       fs.readFileSync(path.join(projectRoot, resource), 'utf8'),
     );
   }
+});
+
+test('should copy manifest icons and action icons', (t) => {
+  const sourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sheet-finder-icons-'));
+  const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sheet-finder-output-'));
+  t.after(() => fs.rmSync(sourceRoot, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(outputRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(sourceRoot, 'src'));
+  fs.mkdirSync(path.join(sourceRoot, 'icons'));
+  fs.writeFileSync(path.join(sourceRoot, 'src', 'service-worker.js'), 'export {};');
+  fs.writeFileSync(path.join(sourceRoot, 'icons', 'icon-16.png'), 'icon16');
+  fs.writeFileSync(path.join(sourceRoot, 'icons', 'icon-128.png'), 'icon128');
+  fs.writeFileSync(
+    path.join(sourceRoot, 'manifest.json'),
+    JSON.stringify(createBuildManifest({
+      icons: { 16: 'icons/icon-16.png', 128: 'icons/icon-128.png' },
+      action: { default_icon: { 16: 'icons/icon-16.png' } },
+    })),
+  );
+
+  const result = runBuild(sourceRoot, outputRoot);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(path.join(outputRoot, 'icons', 'icon-16.png'), 'utf8'), 'icon16');
+  assert.equal(fs.readFileSync(path.join(outputRoot, 'icons', 'icon-128.png'), 'utf8'), 'icon128');
 });
 
 test('should reject a manifest resource that does not exist', (t) => {

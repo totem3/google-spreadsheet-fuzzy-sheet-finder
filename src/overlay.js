@@ -1,122 +1,227 @@
 (function registerOverlay(global) {
-  function createOverlayController({ documentRef = global.document, adapter, searchSheets, normalize }) {
-    const stateApi = global.SheetFinder.overlayState;
-    let state = stateApi.createState();
-    let host;
-    let shadow;
-    let stylesheet;
-    let stylesheetReady = false;
-    let scrollFrameId;
-    let ui;
-    let overlayGeneration = 0;
-    let requestToken = 0;
-    let view = { error: '', status: 'idle' };
-
-    function ensureDom() {
-      if (host) return;
-
-      host = documentRef.createElement('div');
-      host.id = 'sheet-finder-overlay-host';
-      host.setAttribute('aria-live', 'polite');
-      shadow = host.attachShadow({ mode: 'open' });
-
-      const nextStylesheet = documentRef.createElement('link');
-      nextStylesheet.rel = 'stylesheet';
-      nextStylesheet.href = global.chrome?.runtime?.getURL?.('src/overlay.css') || '';
-      const markStylesheetSettled = () => {
-        if (stylesheet !== nextStylesheet) return;
-        stylesheetReady = true;
-        if (state.open) render();
-      };
-      nextStylesheet.addEventListener('load', markStylesheetSettled);
-      nextStylesheet.addEventListener('error', markStylesheetSettled);
-      stylesheet = nextStylesheet;
-      shadow.append(nextStylesheet);
-
-      const backdrop = documentRef.createElement('div');
-      backdrop.className = 'backdrop';
-      backdrop.innerHTML = `
-        <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="sheet-finder-title">
-          <div class="dialog-header">
-            <div class="heading-group">
-              <span class="brand-mark" aria-hidden="true">↗</span>
-              <div>
-                <p class="eyebrow">SHEET FINDER</p>
-                <h1 id="sheet-finder-title">シートへ移動</h1>
-              </div>
-            </div>
-            <div class="header-actions">
-              <button class="header-button refresh" type="button" aria-label="シート一覧を更新" title="更新">↻</button>
-              <button class="header-button close" type="button" aria-label="閉じる" title="閉じる">Esc</button>
-            </div>
+  const STYLESHEET_PATH = 'src/overlay.css';
+  const DIALOG_MARKUP = `
+        <section class="dialog" role="dialog" aria-modal="true" aria-label="シートへ移動">
+          <div class="search-row">
+            <label class="search-box">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input type="search" autocomplete="off" placeholder="シート名を入力" aria-label="シート名を検索" aria-controls="sheet-finder-results">
+            </label>
+            <button class="icon-button refresh" type="button" aria-label="シート一覧を更新" title="更新">↻</button>
+            <button class="icon-button close" type="button" aria-label="閉じる" title="閉じる">Esc</button>
           </div>
-
-          <label class="search-box">
-            <span class="search-icon" aria-hidden="true">⌕</span>
-            <input type="search" autocomplete="off" placeholder="シート名を入力" aria-label="シート名を検索" aria-controls="sheet-finder-results">
-            <kbd>↑↓</kbd>
-          </label>
-
-          <div class="result-meta">
-            <p class="status" role="status" aria-live="polite"></p>
-            <span class="meta-hint">Enterで移動</span>
-          </div>
+          <p class="status" role="status" aria-live="polite"></p>
           <div id="sheet-finder-results" class="results" role="listbox" aria-label="シート検索結果"></div>
           <p class="empty" hidden></p>
         </section>`;
-      shadow.append(backdrop);
+  const LOAD_ERROR_MESSAGE = 'シート一覧を取得できませんでした。Google Sheetsを再読み込みしてください。';
+  const ACTIVATE_ERROR_MESSAGE = 'シートへ移動できませんでした。';
 
-      ui = {
-        backdrop,
-        close: backdrop.querySelector('.close'),
-        dialog: backdrop.querySelector('.dialog'),
-        empty: backdrop.querySelector('.empty'),
-        input: backdrop.querySelector('input'),
-        refresh: backdrop.querySelector('.refresh'),
-        results: backdrop.querySelector('.results'),
-        status: backdrop.querySelector('.status'),
+  /**
+   * @typedef {object} SheetEntry
+   * @property {string} name
+   */
+
+  /**
+   * @typedef {object} SheetsResponse
+   * @property {SheetEntry[]} [sheets]
+   * @property {string | null} [currentName]
+   */
+
+  /**
+   * @typedef {object} GetSheetsOptions
+   * @property {boolean} [force] Read the full list again instead of using a cache.
+   * @property {(partial: SheetsResponse) => void} [onPartial] Receives an
+   *   incomplete list (the visible tabs) while the full list is still loading.
+   */
+
+  /**
+   * @typedef {object} SheetsAdapter
+   * @property {(options?: GetSheetsOptions) => Promise<SheetsResponse>} getSheets
+   * @property {(name: string) => Promise<void>} activateSheet
+   */
+
+  /**
+   * @typedef {object} RefreshOptions
+   * @property {boolean} [force] Bypass the adapter's cache.
+   * @property {boolean} [preserveInput] Keep the query and selected sheet,
+   *   as for an automatic refresh while the user may be typing.
+   */
+
+  /**
+   * One exclusive lifecycle status; `error` holds the message to show.
+   *
+   * @typedef {object} ViewState
+   * @property {string} error
+   * @property {'idle' | 'loading' | 'activating' | 'error'} status
+   */
+
+  /**
+   * @typedef {object} OverlayUi
+   * @property {HTMLElement} backdrop
+   * @property {HTMLButtonElement} close
+   * @property {HTMLElement} dialog
+   * @property {HTMLElement} empty
+   * @property {HTMLInputElement} input
+   * @property {HTMLButtonElement} refresh
+   * @property {HTMLElement} results
+   * @property {HTMLElement} status
+   */
+
+  /**
+   * @param {number} index
+   * @returns {string}
+   */
+  const resultElementId = (index) => `sheet-result-${index}`;
+
+  /**
+   * @param {object} options
+   * @param {Document} [options.documentRef]
+   * @param {SheetsAdapter} options.adapter
+   * @param {(sheets: string[], query: string) => SheetEntry[]} options.searchSheets
+   * @param {(value: unknown) => string} options.normalize
+   */
+  function createOverlayController({ documentRef = global.document, adapter, searchSheets, normalize }) {
+    const stateApi = global.SheetFinder.overlayState;
+    let state = stateApi.createState();
+    /** @type {ViewState} */
+    let view = { error: '', status: 'idle' };
+
+    // DOM, built on the first open and reused afterwards. The host is attached
+    // to the page only while the overlay is open.
+    /** @type {HTMLElement | undefined} */
+    let host;
+    /** @type {OverlayUi | undefined} */
+    let ui;
+    // Scrolling is deferred until the stylesheet settles, since the layout is
+    // meaningless before then.
+    let stylesheetReady = false;
+    /** @type {number | undefined} */
+    let scrollFrameId;
+    // Whether the user typed or moved the selection since the list was last
+    // reset. A late, more complete list then keeps their selection instead of
+    // recomputing the initial one.
+    let selectionTouched = false;
+
+    // Bumped on every open/close so that a pending activation can tell that
+    // the overlay it started in is gone.
+    let overlayGeneration = 0;
+    // Bumped on every sheet request and on close, so that only the latest
+    // response is applied.
+    let requestToken = 0;
+
+    const isBusy = () => view.status === 'loading' || view.status === 'activating';
+
+    /**
+     * @param {ShadowRoot} shadow
+     * @returns {void}
+     */
+    function attachStylesheet(shadow) {
+      const link = documentRef.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = global.chrome?.runtime?.getURL?.(STYLESHEET_PATH) || '';
+      const markStylesheetSettled = () => {
+        // Re-attaching the host may fire the event again; settle only once.
+        if (stylesheetReady) return;
+        stylesheetReady = true;
+        if (state.open) render();
       };
+      link.addEventListener('load', markStylesheetSettled);
+      link.addEventListener('error', markStylesheetSettled);
+      shadow.append(link);
+    }
 
+    /**
+     * @param {HTMLElement} backdrop
+     * @returns {OverlayUi}
+     */
+    function queryUi(backdrop) {
+      return {
+        backdrop,
+        close: /** @type {HTMLButtonElement} */ (backdrop.querySelector('.close')),
+        dialog: /** @type {HTMLElement} */ (backdrop.querySelector('.dialog')),
+        empty: /** @type {HTMLElement} */ (backdrop.querySelector('.empty')),
+        input: /** @type {HTMLInputElement} */ (backdrop.querySelector('input')),
+        refresh: /** @type {HTMLButtonElement} */ (backdrop.querySelector('.refresh')),
+        results: /** @type {HTMLElement} */ (backdrop.querySelector('.results')),
+        status: /** @type {HTMLElement} */ (backdrop.querySelector('.status')),
+      };
+    }
+
+    /**
+     * @param {OverlayUi} elements
+     * @returns {void}
+     */
+    function bindUiEvents(elements) {
+      const { backdrop } = elements;
       backdrop.addEventListener('click', (event) => {
         if (event.target === backdrop) close();
       });
-      ui.close.addEventListener('click', close);
-      ui.refresh.addEventListener('click', requestSheets);
-      ui.input.addEventListener('input', () => {
+      elements.close.addEventListener('click', close);
+      elements.refresh.addEventListener('click', () => requestSheets({ force: true }));
+      elements.input.addEventListener('input', () => {
+        selectionTouched = true;
         state = { ...state, query: ui.input.value, selectedIndex: 0 };
         render();
       });
-      ui.input.addEventListener('keydown', handleKeydown);
-      ui.results.addEventListener('click', (event) => {
+      elements.input.addEventListener('keydown', handleKeydown);
+      elements.results.addEventListener('click', (event) => {
         if (!(event.target instanceof Element)) return;
         const button = event.target.closest('button[data-name]');
         if (button instanceof HTMLElement) activateSelected(button.dataset.name);
       });
+    }
+
+    function ensureDom() {
+      if (host) {
+        documentRef.body.append(host);
+        return;
+      }
+
+      host = documentRef.createElement('div');
+      host.id = 'sheet-finder-overlay-host';
+      host.setAttribute('aria-live', 'polite');
+      const shadow = host.attachShadow({ mode: 'open' });
+      attachStylesheet(shadow);
+
+      const backdrop = documentRef.createElement('div');
+      backdrop.className = 'backdrop';
+      backdrop.innerHTML = DIALOG_MARKUP;
+      shadow.append(backdrop);
+
+      ui = queryUi(backdrop);
+      bindUiEvents(ui);
 
       documentRef.body.append(host);
     }
 
+    /**
+     * @param {KeyboardEvent} event
+     * @returns {void}
+     */
     function handleKeydown(event) {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        close();
-        return;
-      }
+      switch (event.key) {
+        case 'Escape':
+          event.preventDefault();
+          close();
+          return;
 
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault();
-        const results = getResults();
-        const delta = event.key === 'ArrowDown' ? 1 : -1;
-        state = stateApi.moveSelection(state, delta, results.length);
-        render();
-        return;
-      }
+        case 'ArrowDown':
+        case 'ArrowUp': {
+          event.preventDefault();
+          selectionTouched = true;
+          const delta = event.key === 'ArrowDown' ? 1 : -1;
+          state = stateApi.moveSelection(state, delta, getResults().length);
+          render();
+          return;
+        }
 
-      if (event.key === 'Enter') {
-        if (!stateApi.shouldCommitSelection(event)) return;
-        event.preventDefault();
-        const result = getResults()[state.selectedIndex];
-        if (result) activateSelected(result.name);
+        case 'Enter': {
+          if (!stateApi.shouldCommitSelection(event)) return;
+          event.preventDefault();
+          const result = getResults()[state.selectedIndex];
+          if (result) activateSelected(result.name);
+        }
       }
     }
 
@@ -130,6 +235,68 @@
       scrollFrameId = undefined;
     }
 
+    /**
+     * @param {Element} element
+     * @returns {void}
+     */
+    function scheduleScrollIntoView(element) {
+      scrollFrameId = global.requestAnimationFrame(() => {
+        scrollFrameId = undefined;
+        element.scrollIntoView({
+          block: 'center',
+          inline: 'nearest',
+        });
+      });
+    }
+
+    /**
+     * @param {string} className
+     * @param {string} text
+     * @returns {HTMLSpanElement}
+     */
+    function createTextSpan(className, text) {
+      const span = documentRef.createElement('span');
+      span.className = className;
+      span.textContent = text;
+      return span;
+    }
+
+    /**
+     * @param {SheetEntry} result
+     * @param {number} index
+     * @param {string} currentKey Normalized name of the current sheet.
+     * @returns {HTMLButtonElement}
+     */
+    function createResultButton(result, index, currentKey) {
+      const isSelected = index === state.selectedIndex;
+      const button = documentRef.createElement('button');
+      button.type = 'button';
+      button.className = 'result';
+      button.dataset.name = result.name;
+      button.id = resultElementId(index);
+      button.setAttribute('role', 'option');
+      button.setAttribute('aria-selected', String(isSelected));
+      if (isSelected) button.classList.add('is-selected');
+      if (currentKey && normalize(result.name) === currentKey) button.classList.add('is-current');
+
+      button.append(
+        createTextSpan('result-index', String(index + 1).padStart(2, '0')),
+        createTextSpan('result-name', result.name),
+      );
+      return button;
+    }
+
+    /**
+     * @param {number} resultCount
+     * @returns {string}
+     */
+    function describeStatus(resultCount) {
+      if (view.error) return view.error;
+      if (view.status === 'loading') return 'シート一覧を読み込み中…';
+      if (view.status === 'activating') return '移動中…';
+      return `${resultCount}件のシート`;
+    }
+
     function render() {
       cancelScheduledScroll();
       if (!ui) return;
@@ -139,92 +306,116 @@
         ...state,
         selectedIndex: Math.min(state.selectedIndex, Math.max(0, results.length - 1)),
       };
-      ui.input.value = state.query;
-      ui.input.setAttribute('aria-activedescendant', results[state.selectedIndex] ? `sheet-result-${state.selectedIndex}` : '');
-      ui.results.replaceChildren();
+      const { selectedIndex } = state;
+
+      // Assigning an unchanged value is skipped so that a background update
+      // cannot disturb the caret or an IME composition.
+      if (ui.input.value !== state.query) ui.input.value = state.query;
+      ui.input.setAttribute('aria-activedescendant', results[selectedIndex] ? resultElementId(selectedIndex) : '');
       ui.empty.hidden = results.length !== 0;
       ui.empty.textContent = view.error || (state.sheets.length ? '一致するシートがありません' : 'シート一覧がありません');
 
-      for (const [index, result] of results.entries()) {
-        const button = documentRef.createElement('button');
-        button.type = 'button';
-        button.className = 'result';
-        button.dataset.name = result.name;
-        button.id = `sheet-result-${index}`;
-        button.setAttribute('role', 'option');
-        button.setAttribute('aria-selected', String(index === state.selectedIndex));
-        if (index === state.selectedIndex) button.classList.add('is-selected');
-        if (normalize(result.name) === normalize(state.currentName)) button.classList.add('is-current');
+      const currentKey = normalize(state.currentName);
+      ui.results.replaceChildren(
+        ...results.map((result, index) => createResultButton(result, index, currentKey)),
+      );
 
-        const indexLabel = documentRef.createElement('span');
-        indexLabel.className = 'result-index';
-        indexLabel.textContent = String(index + 1).padStart(2, '0');
-        const name = documentRef.createElement('span');
-        name.className = 'result-name';
-        name.textContent = result.name;
-        button.append(indexLabel, name);
-        ui.results.append(button);
-      }
-
-      const selectedResult = ui.results.children[state.selectedIndex];
-      if (selectedResult && stylesheetReady) {
-        scrollFrameId = global.requestAnimationFrame(() => {
-          scrollFrameId = undefined;
-          selectedResult.scrollIntoView({
-            block: 'center',
-            inline: 'nearest',
-          });
-        });
-      }
+      const selectedElement = ui.results.children[selectedIndex];
+      if (selectedElement && stylesheetReady) scheduleScrollIntoView(selectedElement);
 
       ui.status.dataset.tone = view.error ? 'error' : 'normal';
-      ui.status.textContent = view.error || (view.status === 'loading' ? 'シート一覧を読み込み中…' : view.status === 'activating' ? '移動中…' : `${results.length}件のシート`);
-      ui.refresh.disabled = view.status === 'loading' || view.status === 'activating';
+      ui.status.textContent = describeStatus(results.length);
+      ui.refresh.disabled = isBusy();
       ui.close.disabled = view.status === 'activating';
     }
 
-    async function requestSheets() {
+    /**
+     * Shows `response` as the sheet list.
+     *
+     * @param {SheetsResponse} response
+     * @param {boolean} keepInput Keep the query, and the selection once the
+     *   user moved it, rather than starting over.
+     * @returns {void}
+     */
+    function applySheets(response, keepInput) {
+      const sheets = response.sheets || [];
+      const names = sheets.map((sheet) => sheet.name);
+      if (!keepInput || !selectionTouched) {
+        // Nothing typed or selected yet: pick the initial selection again, so
+        // that a previous sheet missing from a partial list is still chosen.
+        const query = keepInput ? state.query : '';
+        state = stateApi.open(state, sheets, response.currentName, searchSheets(names, ''));
+        state = { ...state, query };
+        if (!keepInput) selectionTouched = false;
+        return;
+      }
+
+      const selectedName = getResults()[state.selectedIndex]?.name;
+      const results = searchSheets(names, state.query);
+      state = stateApi.mergeSheets(state, sheets, response.currentName, results, selectedName);
+    }
+
+    /**
+     * Loads the sheet list. Visible tabs reported through `onPartial` are shown
+     * at once; the complete list is merged in when it arrives.
+     *
+     * @param {RefreshOptions} [options]
+     * @returns {Promise<void>}
+     */
+    async function requestSheets({ force = false, preserveInput = false } = {}) {
       if (!state.open || view.status === 'activating') return;
       const token = ++requestToken;
+      const isStale = () => !state.open || token !== requestToken;
+      // After the first list of this request, later ones are merged into it.
+      let keepInput = preserveInput;
       view = { error: '', status: 'loading' };
       render();
 
       try {
-        const response = await adapter.getSheets();
-        if (!state.open || token !== requestToken) return;
-        const sheets = response.sheets || [];
-        const orderedResults = searchSheets(sheets.map((sheet) => sheet.name), '');
-        state = stateApi.open(state, sheets, response.currentName, orderedResults);
-        view = { error: '', status: 'idle' };
+        const response = await adapter.getSheets({
+          force,
+          onPartial: (partial) => {
+            if (isStale()) return;
+            applySheets(partial, keepInput);
+            keepInput = true;
+            render();
+          },
+        });
+        if (isStale()) return;
+        applySheets(response, keepInput);
+        // A sheet may already be activating from the partial list.
+        if (view.status === 'loading') view = { error: '', status: 'idle' };
         render();
-        ui.input.focus();
+        // Opening the "All sheets" menu can move focus into the page.
+        if (view.status !== 'activating') ui.input.focus();
       } catch (error) {
-        if (!state.open || token !== requestToken) return;
-        view = {
-          error: error?.message || 'シート一覧を取得できませんでした。Google Sheetsを再読み込みしてください。',
-          status: 'error',
-        };
+        if (isStale() || view.status === 'activating') return;
+        view = { error: error?.message || LOAD_ERROR_MESSAGE, status: 'error' };
         render();
         ui.input.focus();
       }
     }
 
+    /**
+     * @param {string} name
+     * @returns {Promise<void>}
+     */
     async function activateSelected(name) {
-      if (view.status === 'loading' || view.status === 'activating') return;
+      // Activation is allowed while the complete list is still loading, since
+      // the visible tabs are already listed.
+      if (view.status === 'activating') return;
       const generation = overlayGeneration;
+      const isStale = () => !state.open || generation !== overlayGeneration;
       view = { error: '', status: 'activating' };
       render();
 
       try {
         await adapter.activateSheet(name);
-        if (!state.open || generation !== overlayGeneration) return;
+        if (isStale()) return;
         close();
       } catch (error) {
-        if (!state.open || generation !== overlayGeneration) return;
-        view = {
-          error: error?.message || 'シートへ移動できませんでした。',
-          status: 'error',
-        };
+        if (isStale()) return;
+        view = { error: error?.message || ACTIVATE_ERROR_MESSAGE, status: 'error' };
         render();
       }
     }
@@ -234,10 +425,11 @@
       overlayGeneration += 1;
       ensureDom();
       state = stateApi.open(state, [], null);
-      view = { error: '', status: 'loading' };
-      render();
-      ui.input.focus();
+      selectionTouched = false;
+      // Renders the loading state, or the list itself when the adapter can
+      // answer synchronously (visible tabs) or from its cache.
       requestSheets();
+      ui.input.focus();
     }
 
     function close() {
@@ -246,12 +438,16 @@
       cancelScheduledScroll();
       state = stateApi.close(state);
       view = { error: '', status: 'idle' };
+      // Keep the DOM for the next open; only detach it from the page.
       host?.remove();
-      host = undefined;
-      shadow = undefined;
-      stylesheet = undefined;
-      stylesheetReady = false;
-      ui = undefined;
+    }
+
+    /**
+     * @param {RefreshOptions} [options]
+     * @returns {Promise<void>}
+     */
+    function refresh(options) {
+      return requestSheets(options);
     }
 
     function toggle() {
@@ -259,6 +455,10 @@
       else open();
     }
 
+    /**
+     * @param {string} name
+     * @returns {void}
+     */
     function observeCurrentSheet(name) {
       state = stateApi.observeCurrentSheet(state, name);
     }
@@ -268,11 +468,11 @@
       isOpen: () => state.open,
       observeCurrentSheet,
       open,
-      refresh: requestSheets,
+      refresh,
       toggle,
     };
   }
 
-  global.SheetFinder = global.SheetFinder || {};
+  global.SheetFinder ||= {};
   global.SheetFinder.createOverlayController = createOverlayController;
 })(globalThis);

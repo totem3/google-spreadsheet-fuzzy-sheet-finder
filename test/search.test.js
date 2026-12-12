@@ -11,10 +11,11 @@ test('ranks exact before prefix before middle matches', () => {
   assert.deepEqual(results.map(({ name }) => name), ['売上', '売上サマリー', '月次売上', '前年売上']);
 });
 
-test('returns every sheet for an empty query', () => {
-  assert.deepEqual(searchSheets(['A', 'B'], ''), [
-    { name: 'A', index: 0, rank: 3, matchIndex: -1 },
-    { name: 'B', index: 1, rank: 3, matchIndex: -1 },
+test('returns every sheet in sheet order for an empty query', () => {
+  assert.deepEqual(searchSheets(['長い名前のシート', 'A', '中くらい'], ''), [
+    { name: '長い名前のシート', index: 0, rank: 3, matchIndex: -1 },
+    { name: 'A', index: 1, rank: 3, matchIndex: -1 },
+    { name: '中くらい', index: 2, rank: 3, matchIndex: -1 },
   ]);
 });
 
