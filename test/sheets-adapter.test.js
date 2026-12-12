@@ -187,16 +187,64 @@ const fastFrames = { requestAnimationFrame: (callback) => setTimeout(callback, 0
  * `menuDelayPolls` hides the menu items for that many reads after opening;
  * `Infinity` means the menu never renders.
  */
-function createSheetsDocument({ tabs, menu, current = null, menuDelayPolls = 0, escapeCloses = false }) {
+function createSheetsDocument({
+  tabs,
+  menu,
+  current = null,
+  menuDelayPolls = 0,
+  escapeCloses = false,
+  closeDelayMs = 0,
+  lateContainerAfterPolls = Infinity,
+  failMenuRead = false,
+}) {
   const stats = { controlClicks: 0, menuQueries: 0, tabQueries: 0, visibilityChecks: 0 };
-  const page = { tabs: [...tabs], menu: [...menu], menuOpen: false, readsSinceOpen: 0, log: [] };
+  const page = {
+    tabs: [...tabs],
+    menu: [...menu],
+    menuOpen: false,
+    readsSinceOpen: 0,
+    log: [],
+    // Inline opacity of every menu container, captured whenever the open menu
+    // is read, an item is activated, or the menu closes.
+    opacityLog: [],
+  };
   const documentRef = {
     defaultView: { getComputedStyle: () => ({}) },
     dispatchEvent: (event) => {
-      if (escapeCloses && event.key === 'Escape') page.menuOpen = false;
+      if (escapeCloses && event.key === 'Escape') closeMenu();
       return true;
     },
   };
+  const container = (name, isShown, inline) => ({
+    name,
+    ownerDocument: documentRef,
+    style: createStyle(inline),
+    get offsetParent() { return isShown() ? {} : null; },
+    getClientRects: () => (isShown() ? [{}] : []),
+  });
+  // The "All sheets" menu, and a menu-bar menu that Sheets keeps hidden in the
+  // document with an inline opacity of its own.
+  const sheetsMenu = container('sheets', () => page.menuOpen);
+  const menuBarMenu = container('menubar', () => false, { opacity: '0.5' });
+  // A container that Sheets adds only after the menu has been open for a while.
+  const lateMenu = container('late', () => page.menuOpen);
+  page.containers = [sheetsMenu, menuBarMenu];
+  const captureOpacity = (event) => {
+    page.opacityLog.push({
+      event,
+      opacity: Object.fromEntries(page.containers.map((item) => [item.name, item.style.opacity])),
+    });
+  };
+  function closeMenu() {
+    if (!page.menuOpen) return;
+    const close = () => {
+      if (!page.menuOpen) return;
+      captureOpacity('close');
+      page.menuOpen = false;
+    };
+    if (closeDelayMs) setTimeout(close, closeDelayMs);
+    else close();
+  }
   const createNode = (text, onActivate) => ({
     ownerDocument: documentRef,
     textContent: text,
@@ -221,9 +269,10 @@ function createSheetsDocument({ tabs, menu, current = null, menuDelayPolls = 0, 
   const menuNode = (name) => {
     if (!menuNodes.has(name)) {
       menuNodes.set(name, createNode(name, (activated) => {
+        captureOpacity(`activate:${activated}`);
         page.activated = activated;
         page.log.push(`activate:${activated}`);
-        page.menuOpen = false;
+        closeMenu();
       }));
     }
     return menuNodes.get(name);
@@ -232,9 +281,14 @@ function createSheetsDocument({ tabs, menu, current = null, menuDelayPolls = 0, 
     ...createNode(''),
     click: () => {
       stats.controlClicks += 1;
-      page.menuOpen = !page.menuOpen;
-      page.log.push(page.menuOpen ? 'open' : 'close');
       page.readsSinceOpen = 0;
+      if (page.menuOpen) {
+        page.log.push('close');
+        closeMenu();
+      } else {
+        page.menuOpen = true;
+        page.log.push('open');
+      }
     },
   };
   documentRef.querySelector = (selector) => {
@@ -251,11 +305,30 @@ function createSheetsDocument({ tabs, menu, current = null, menuDelayPolls = 0, 
       stats.menuQueries += 1;
       if (!page.menuOpen) return [];
       page.readsSinceOpen += 1;
+      captureOpacity('read');
+      if (failMenuRead) throw new Error('menu read failed');
+      if (page.readsSinceOpen >= lateContainerAfterPolls && !page.containers.includes(lateMenu)) {
+        page.containers.push(lateMenu);
+      }
       return page.readsSinceOpen > menuDelayPolls ? page.menu.map(menuNode) : [];
     }
+    if (selector === '[role="menu"], .goog-menu') return [...page.containers];
     return [];
   };
   return { documentRef, page, stats };
+}
+
+/** A minimal inline CSSStyleDeclaration. */
+function createStyle(inline = {}) {
+  const properties = new Map(Object.entries(inline).map(([name, value]) => [name, { value, priority: '' }]));
+  return {
+    getPropertyValue: (name) => properties.get(name)?.value ?? '',
+    getPropertyPriority: (name) => properties.get(name)?.priority ?? '',
+    setProperty: (name, value, priority = '') => { properties.set(name, { value: String(value), priority }); },
+    removeProperty: (name) => { properties.delete(name); },
+    has: (name) => properties.has(name),
+    get opacity() { return properties.get('opacity')?.value ?? ''; },
+  };
 }
 
 // Array.from returns an array of this realm, which deepEqual can compare.
@@ -509,4 +582,140 @@ test('activating a sheet waits for a menu read in progress', async () => {
   // The listing opens and closes the menu before the activation opens it.
   assert.deepEqual(page.log, ['open', 'close', 'open', 'activate:非表示']);
   assert.equal(page.menuOpen, false);
+});
+
+/**
+ * @param {ReturnType<typeof createSheetsDocument>['page']} page
+ */
+function assertMenusRestored(page) {
+  const [sheetsMenu, menuBarMenu, lateMenu] = page.containers;
+  assert.equal(sheetsMenu.style.has('opacity'), false, 'the menu kept an inline opacity');
+  assert.equal(menuBarMenu.style.opacity, '0.5');
+  assert.equal(menuBarMenu.style.getPropertyPriority('opacity'), '');
+  if (lateMenu) assert.equal(lateMenu.style.has('opacity'), false, 'a late menu kept an inline opacity');
+}
+
+const allHidden = (entry) => Object.values(entry.opacity).every((opacity) => opacity === '0');
+
+test('hides every menu container while reading the all-sheets menu and restores them afterwards', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    menuDelayPolls: 2,
+    lateContainerAfterPolls: 2,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  const response = await adapter.getSheets({ force: true });
+
+  assert.deepEqual(names(response), ['A', '非表示']);
+  const reads = page.opacityLog.filter((entry) => entry.event === 'read');
+  assert.ok(reads.length >= 3);
+  // Containers present when the menu opened are hidden before the first read.
+  for (const entry of reads) {
+    assert.equal(entry.opacity.sheets, '0');
+    assert.equal(entry.opacity.menubar, '0');
+  }
+  // The late container is hidden by the poll that follows its appearance.
+  const lateReads = reads.filter((entry) => 'late' in entry.opacity);
+  assert.ok(lateReads.length > 0);
+  assert.ok(lateReads.every((entry) => entry.opacity.late === '0'));
+  assert.ok(page.opacityLog.filter((entry) => entry.event === 'close').every(allHidden));
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('restores menu opacity when the menu never renders', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    menuDelayPolls: Infinity,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  const response = await adapter.getSheets();
+
+  assert.deepEqual(names(response), ['A']);
+  assert.ok(page.opacityLog.filter((entry) => entry.event === 'read').every(allHidden));
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('restores menu opacity when reading the menu fails', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    failMenuRead: true,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  await assert.rejects(adapter.getSheets(), /menu read failed/);
+
+  assert.ok(page.opacityLog.length > 0);
+  assert.ok(page.opacityLog.every(allHidden));
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('keeps a slowly closing menu hidden until it has closed', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    closeDelayMs: 30,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  await adapter.getSheets();
+
+  const closes = page.opacityLog.filter((entry) => entry.event === 'close');
+  assert.equal(closes.length, 1);
+  assert.ok(allHidden(closes[0]), 'the menu was shown again before it closed');
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('hides the menu while activating a menu-only sheet and restores it afterwards', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+    menuDelayPolls: 1,
+    closeDelayMs: 20,
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  await adapter.activateSheet('非表示');
+
+  assert.equal(page.activated, '非表示');
+  const activation = page.opacityLog.find((entry) => entry.event === 'activate:非表示');
+  assert.ok(activation && allHidden(activation));
+  assert.ok(page.opacityLog.every(allHidden));
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('restores menu opacity when the activated sheet is missing from the menu', async () => {
+  const { documentRef, page } = createSheetsDocument({
+    tabs: ['A'],
+    menu: ['A', '非表示'],
+  });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+
+  await assert.rejects(adapter.activateSheet('missing'), (error) => error.code === 'SHEET_NOT_FOUND');
+
+  assert.ok(page.opacityLog.length > 0);
+  assert.ok(page.opacityLog.every(allHidden));
+  assert.equal(page.menuOpen, false);
+  assertMenusRestored(page);
+});
+
+test('does not touch menu opacity on a cache hit', async () => {
+  const { documentRef, page } = createSheetsDocument({ tabs: ['A'], menu: ['A', '非表示'] });
+  const adapter = loadAdapter(fastFrames)(documentRef);
+  await adapter.getSheets();
+  const [sheetsMenu] = page.containers;
+  sheetsMenu.style.setProperty('opacity', '0.8');
+
+  await adapter.getSheets();
+
+  assert.equal(sheetsMenu.style.opacity, '0.8');
 });

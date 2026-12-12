@@ -27,6 +27,12 @@
    * case is not slower; usually the items are found within a frame or two.
    */
   const MENU_OPEN_TIMEOUT_MS = 120;
+  /**
+   * Upper bound on how long hidden menus stay hidden after they were told to
+   * close, in case Sheets closes them asynchronously. Restoring a menu that is
+   * still open would show it for a moment.
+   */
+  const MENU_CLOSE_TIMEOUT_MS = 120;
   /** Frame interval used when animation frames are unavailable or paused. */
   const FRAME_FALLBACK_MS = 16;
 
@@ -236,17 +242,121 @@
   }
 
   /**
+   * @typedef {object} MenuHider
+   * @property {() => void} hide Makes every menu container in the document
+   *   transparent, including ones added since the last call.
+   * @property {() => Promise<void>} restore Waits, up to a bound, until the
+   *   hidden containers are closed, then puts their inline opacity back.
+   * @property {() => void} markOpening Remembers which hidden containers are
+   *   already shown, right before the adapter opens a menu.
+   * @property {() => any} findOpened A hidden container that is shown now but
+   *   was not when `markOpening` ran, or null.
+   */
+
+  /**
+   * Keeps the menus that the adapter opens from ever being painted.
+   *
+   * Only `opacity` is changed: unlike `display` and `visibility`, it leaves
+   * the boxes and computed styles that `isVisible` relies on untouched, so
+   * the menu can still be read and its items clicked. The previous inline
+   * value and priority of each container are restored afterwards, so the
+   * page's own menus behave as before.
+   *
+   * @param {any} documentRef
+   * @returns {MenuHider}
+   */
+  function createMenuHider(documentRef) {
+    /** @type {Map<any, { value: string, priority: string }>} */
+    const hidden = new Map();
+    /** @type {Set<any>} */
+    const shownBeforeOpening = new Set();
+
+    /**
+     * @param {any} container
+     * @returns {boolean}
+     */
+    const isShown = (container) => {
+      try {
+        return isVisible(container);
+      } catch {
+        return false;
+      }
+    };
+
+    function hide() {
+      const containers = documentRef.querySelectorAll?.(MENU_CONTAINER_SELECTOR) ?? [];
+      for (const container of containers) {
+        const style = container?.style;
+        if (hidden.has(container) || typeof style?.setProperty !== 'function') continue;
+        hidden.set(container, {
+          value: style.getPropertyValue('opacity'),
+          priority: style.getPropertyPriority('opacity'),
+        });
+        // `important` also wins over the page's own stylesheet rules.
+        style.setProperty('opacity', '0', 'important');
+      }
+    }
+
+    function restoreNow() {
+      for (const [container, { value, priority }] of hidden) {
+        try {
+          if (value) container.style.setProperty('opacity', value, priority);
+          else container.style.removeProperty('opacity');
+        } catch {
+          // A container that cannot be restored must not keep the others hidden.
+        }
+      }
+      hidden.clear();
+    }
+
+    async function restore() {
+      try {
+        const deadline = now() + MENU_CLOSE_TIMEOUT_MS;
+        for (;;) {
+          const stillOpen = [...hidden.keys()].some(isShown);
+          const remaining = deadline - now();
+          if (!stillOpen || remaining <= 0) break;
+          // Also covers a container that the closing menu added late.
+          hide();
+          await nextFrame(Math.min(FRAME_FALLBACK_MS, remaining));
+        }
+      } finally {
+        restoreNow();
+      }
+    }
+
+    function markOpening() {
+      for (const container of hidden.keys()) {
+        if (isShown(container)) shownBeforeOpening.add(container);
+      }
+    }
+
+    function findOpened() {
+      for (const container of hidden.keys()) {
+        if (!shownBeforeOpening.has(container) && isShown(container)) return container;
+      }
+      return null;
+    }
+
+    return { hide, restore, markOpening, findOpened };
+  }
+
+  /**
    * Polls, once per frame, until the visible menu items stop changing or the
    * timeout passes. The first check runs synchronously after the menu opened.
    *
    * @param {any} documentRef
    * @param {(items: any[]) => boolean} [isDone] Ends polling early when true.
+   * @param {MenuHider} [hider] Hides menu containers before each check. The
+   *   checks after the first run in animation frame callbacks, which come
+   *   before the frame is painted, so a newly rendered menu is never shown.
    * @returns {Promise<any[]>} The last visible menu items read.
    */
-  async function waitForMenuItems(documentRef, isDone) {
+  async function waitForMenuItems(documentRef, isDone, hider) {
     const deadline = now() + MENU_OPEN_TIMEOUT_MS;
     let previousCount = -1;
     for (;;) {
+      hider?.hide();
       const items = getVisibleMenuItems(documentRef);
       if (items.length && (items.length === previousCount || isDone?.(items))) return items;
       const remaining = deadline - now();
@@ -321,15 +431,36 @@
     const control = findAllSheetsControl(documentRef);
     if (!control) return [];
 
-    control.click();
+    const hider = createMenuHider(documentRef);
     /** @type {any[]} */
     let items = [];
     try {
-      items = await waitForMenuItems(documentRef);
+      openMenuHidden(control, hider);
+      items = await waitForMenuItems(documentRef, undefined, hider);
       return uniqueNames(items, true);
     } finally {
-      closeMenu(documentRef, control, items[0]);
+      try {
+        // Without items, the container that opened tells whether it closed.
+        closeMenu(documentRef, control, items[0] ?? hider.findOpened());
+      } finally {
+        await hider.restore();
+      }
     }
+  }
+
+  /**
+   * Opens a menu through its control without letting it be painted. Menus
+   * that Sheets keeps in the document are hidden before the click; menus
+   * created by the click are hidden right after it, in the same task.
+   *
+   * @param {any} control
+   * @param {MenuHider} hider
+   */
+  function openMenuHidden(control, hider) {
+    hider.hide();
+    hider.markOpening();
+    control.click();
+    hider.hide();
   }
 
   /**
@@ -448,15 +579,20 @@
 
         const control = findAllSheetsControl(documentRef);
         if (control) {
-          control.click();
+          const hider = createMenuHider(documentRef);
           /** @type {any[]} */
           let items = [];
           let activated = false;
           try {
+            openMenuHidden(control, hider);
             // The polled items are visible already; match on labels only.
             const findItem = (/** @type {any[]} */ candidates) =>
               candidates.find((element) => normalize(getLabel(element)) === key);
-            items = await waitForMenuItems(documentRef, (candidates) => Boolean(findItem(candidates)));
+            items = await waitForMenuItems(
+              documentRef,
+              (candidates) => Boolean(findItem(candidates)),
+              hider,
+            );
             const menuItem = findItem(items);
             if (menuItem) {
               clickLikeUser(menuItem, documentRef);
@@ -464,8 +600,12 @@
               return;
             }
           } finally {
-            // Choosing a menu item closes the menu by itself.
-            if (!activated) closeMenu(documentRef, control, items[0]);
+            try {
+              // Choosing a menu item closes the menu by itself.
+              if (!activated) closeMenu(documentRef, control, items[0] ?? hider.findOpened());
+            } finally {
+              await hider.restore();
+            }
           }
         }
 
