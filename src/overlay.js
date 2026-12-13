@@ -292,7 +292,9 @@
      */
     function describeStatus(resultCount) {
       if (view.error) return view.error;
-      if (view.status === 'loading') return 'シート一覧を読み込み中…';
+      // Once a list is shown (visible tabs or a cached list), loading goes on
+      // quietly: the count stays, and changes only if the list does.
+      if (view.status === 'loading' && !state.sheets.length) return 'シート一覧を読み込み中…';
       if (view.status === 'activating') return '移動中…';
       return `${resultCount}件のシート`;
     }
@@ -324,7 +326,9 @@
       if (selectedElement && stylesheetReady) scheduleScrollIntoView(selectedElement);
 
       ui.status.dataset.tone = view.error ? 'error' : 'normal';
-      ui.status.textContent = describeStatus(results.length);
+      // Skipping an unchanged text keeps the live region from announcing it again.
+      const statusText = describeStatus(results.length);
+      if (ui.status.textContent !== statusText) ui.status.textContent = statusText;
       ui.refresh.disabled = isBusy();
       ui.close.disabled = view.status === 'activating';
     }
@@ -369,10 +373,9 @@
       // After the first list of this request, later ones are merged into it.
       let keepInput = preserveInput;
       view = { error: '', status: 'loading' };
-      render();
 
       try {
-        const response = await adapter.getSheets({
+        const pending = adapter.getSheets({
           force,
           onPartial: (partial) => {
             if (isStale()) return;
@@ -381,6 +384,11 @@
             render();
           },
         });
+        // Rendered after the adapter had its chance to report the visible tabs
+        // synchronously, so the loading status is not written just to be
+        // replaced by the list in the same task.
+        render();
+        const response = await pending;
         if (isStale()) return;
         applySheets(response, keepInput);
         // A sheet may already be activating from the partial list.

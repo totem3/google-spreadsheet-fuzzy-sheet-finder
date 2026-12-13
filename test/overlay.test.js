@@ -15,6 +15,14 @@ class FakeElement {
     this.dataset = {};
     this.scrollIntoViewCalls = [];
     this.value = '';
+    this.text = '';
+    this.textWrites = [];
+  }
+
+  get textContent() { return this.text; }
+  set textContent(value) {
+    this.text = String(value);
+    this.textWrites.push(this.text);
   }
 
   set className(value) {
@@ -885,7 +893,8 @@ test('should show the visible tabs immediately while the complete list loads', a
   // Rendered synchronously, without waiting for the adapter's promise.
   assert.deepEqual(resultNames(documentRef), ['売上', '経費']);
   assert.equal(selectedName(documentRef), '経費');
-  assert.equal(documentRef.dialogElements['.status'].textContent, 'シート一覧を読み込み中…');
+  // The visible list is counted at once instead of announcing the loading.
+  assert.equal(documentRef.dialogElements['.status'].textContent, '2件のシート');
   assert.equal(documentRef.activeElement, documentRef.dialogElements.input);
 
   complete.resolve({
@@ -897,6 +906,106 @@ test('should show the visible tabs immediately while the complete list loads', a
   assert.deepEqual(resultNames(documentRef), ['売上', '経費', '非表示シート']);
   assert.equal(selectedName(documentRef), '経費');
   assert.equal(documentRef.dialogElements['.status'].textContent, '3件のシート');
+});
+
+test('should not flip the status while a partial list is shown and the count stays the same', async () => {
+  const documentRef = createDocument(true);
+  const sheets = [{ name: '売上' }, { name: '経費' }];
+  const { adapter, complete } = createTwoPhaseAdapter({ sheets, currentName: '売上' });
+  const controller = loadController(documentRef, adapter);
+
+  controller.open();
+  const status = documentRef.dialogElements['.status'];
+  assert.equal(status.textContent, '2件のシート');
+  const writesAfterOpen = status.textWrites.length;
+
+  complete.resolve({ sheets, currentName: '売上' });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(status.textContent, '2件のシート');
+  assert.equal(status.textWrites.length, writesAfterOpen);
+  assert.equal(status.textWrites.includes('シート一覧を読み込み中…'), false);
+});
+
+test('should update the status count once when the complete list changes the count', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({
+    sheets: [{ name: 'A' }, { name: 'B' }],
+    currentName: 'A',
+  });
+  const controller = loadController(documentRef, adapter);
+
+  controller.open();
+  const status = documentRef.dialogElements['.status'];
+  status.textWrites.length = 0;
+  complete.resolve({ sheets: [{ name: 'A' }, { name: 'B' }, { name: 'C' }], currentName: 'A' });
+  await flushAsyncWork(documentRef);
+
+  assert.deepEqual(status.textWrites, ['3件のシート']);
+});
+
+test('should show the loading status only while nothing is listed yet', async () => {
+  const documentRef = createDocument(true);
+  const pending = createDeferred();
+  const controller = loadController(documentRef, { getSheets: () => pending.promise });
+
+  controller.open();
+  const status = documentRef.dialogElements['.status'];
+  assert.equal(status.textContent, 'シート一覧を読み込み中…');
+  assert.equal(documentRef.dialogElements['.results'].children.length, 0);
+
+  pending.resolve({ sheets: [{ name: 'A' }], currentName: 'A' });
+  await flushAsyncWork(documentRef);
+  assert.equal(status.textContent, '1件のシート');
+});
+
+test('should keep the shown count while the refresh button forces a fresh read', async () => {
+  const documentRef = createDocument(true);
+  const responses = [
+    { sheets: [{ name: 'A' }, { name: 'B' }], currentName: 'A' },
+    { sheets: [{ name: 'A' }, { name: 'B' }], currentName: 'A' },
+    { sheets: [{ name: 'A' }, { name: 'B' }, { name: 'C' }], currentName: 'A' },
+  ];
+  const reads = [];
+  const controller = loadController(documentRef, {
+    getSheets: (options) => {
+      reads.push(createDeferred());
+      reads.at(-1).force = Boolean(options?.force);
+      return reads.at(-1).promise;
+    },
+  });
+  controller.open();
+  reads[0].resolve(responses[0]);
+  await flushAsyncWork(documentRef);
+  const status = documentRef.dialogElements['.status'];
+  const refresh = documentRef.dialogElements['.refresh'];
+
+  status.textWrites.length = 0;
+  refresh.dispatch('click');
+  assert.equal(reads[1].force, true);
+  assert.equal(status.textContent, '2件のシート');
+  reads[1].resolve(responses[1]);
+  await flushAsyncWork(documentRef);
+  assert.deepEqual(status.textWrites, []);
+
+  refresh.dispatch('click');
+  reads[2].resolve(responses[2]);
+  await flushAsyncWork(documentRef);
+  assert.deepEqual(status.textWrites, ['3件のシート']);
+});
+
+test('should still show a load error after a partial list', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({ sheets: [{ name: 'A' }], currentName: 'A' });
+  const controller = loadController(documentRef, adapter);
+
+  controller.open();
+  complete.reject(new Error('読み込み失敗'));
+  await flushAsyncWork(documentRef);
+
+  const status = documentRef.dialogElements['.status'];
+  assert.equal(status.textContent, '読み込み失敗');
+  assert.equal(status.dataset.tone, 'error');
 });
 
 test('should keep the query and the selected sheet when the complete list arrives while typing', async () => {
