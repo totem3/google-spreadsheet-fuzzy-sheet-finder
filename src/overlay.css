@@ -18,6 +18,10 @@
   pointer-events: auto;
 }
 
+/* The grid display above would otherwise override the hidden attribute
+   while the stylesheet fallback is still loading. */
+.backdrop[hidden] { display: none; }
+
 .dialog {
   width: min(560px, calc(100vw - 40px));
   overflow: hidden;
@@ -102,8 +106,13 @@ input::placeholder { color: #80868b; }
 .results {
   max-height: min(48vh, 410px);
   overflow-y: auto;
+  /* Rows keep their width when a longer list brings in the scrollbar. */
+  scrollbar-gutter: stable;
   padding: 4px 6px 8px;
 }
+
+/* No padding box above the empty message while nothing is listed. */
+.results:empty { display: none; }
 
 .result {
   display: flex;

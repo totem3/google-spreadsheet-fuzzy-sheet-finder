@@ -16,6 +16,11 @@
         </section>`;
   const LOAD_ERROR_MESSAGE = 'シート一覧を取得できませんでした。Google Sheetsを再読み込みしてください。';
   const ACTIVATE_ERROR_MESSAGE = 'シートへ移動できませんでした。';
+  // A quick switch closes the overlay before this, so its status never flashes.
+  const ACTIVATING_STATUS_DELAY_MS = 150;
+  // Shows the overlay unstyled rather than not at all if the <link> fallback
+  // never reports load or error.
+  const STYLESHEET_SETTLE_TIMEOUT_MS = 1000;
 
   /**
    * @typedef {object} SheetEntry
@@ -69,6 +74,18 @@
    */
 
   /**
+   * How render() scrolls the results: not at all, just enough to show the
+   * selected row, the selected row to the middle, or back to the first row.
+   *
+   * @typedef {'none' | 'nearest' | 'center' | 'top'} ScrollMode
+   */
+
+  /**
+   * @typedef {object} RenderOptions
+   * @property {ScrollMode} [scroll]
+   */
+
+  /**
    * @param {number} index
    * @returns {string}
    */
@@ -91,13 +108,29 @@
     // to the page only while the overlay is open.
     /** @type {HTMLElement | undefined} */
     let host;
+    /** @type {ShadowRoot | undefined} */
+    let shadowRoot;
     /** @type {OverlayUi | undefined} */
     let ui;
-    // Scrolling is deferred until the stylesheet settles, since the layout is
-    // meaningless before then.
+    // Whether the overlay stylesheet applies (or failed to load). Until then
+    // the backdrop stays hidden and nothing is scrolled, since the layout is
+    // meaningless.
     let stylesheetReady = false;
-    /** @type {number | undefined} */
-    let scrollFrameId;
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let stylesheetSettleTimer;
+    // overlay.css as a constructable stylesheet, fetched when the content
+    // script starts so that the first open can apply it synchronously.
+    /** @type {CSSStyleSheet | undefined} */
+    let preloadedStylesheet;
+    // What the result rows currently show, so that a render with the same
+    // list only moves the selection instead of rebuilding the rows.
+    /** @type {string | undefined} */
+    let renderedListKey;
+    let renderedSelectedIndex = -1;
+    // The activating status is shown only once activation takes a while.
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let activatingTimer;
+    let activatingShown = false;
     // Whether the user typed or moved the selection since the list was last
     // reset. A late, more complete list then keeps their selection instead of
     // recomputing the initial one.
@@ -110,24 +143,96 @@
     // response is applied.
     let requestToken = 0;
 
-    const isBusy = () => view.status === 'loading' || view.status === 'activating';
+    // A call rather than an inline comparison, so that type narrowing does
+    // not outlive the awaits and calls that change the view.
+    const isActivating = () => view.status === 'activating';
+
+    preloadStylesheet();
+
+    /**
+     * Replaces the view state. Leaving (or re-entering) the activating state
+     * also drops its pending or shown status.
+     *
+     * @param {ViewState} next
+     * @returns {void}
+     */
+    function setView(next) {
+      clearTimeout(activatingTimer);
+      activatingTimer = undefined;
+      activatingShown = false;
+      view = next;
+    }
+
+    function focusInput() {
+      ui?.input.focus({ preventScroll: true });
+    }
+
+    /**
+     * Fetches overlay.css (a web-accessible resource) into a constructable
+     * stylesheet. Where that is unavailable or fails, the <link> fallback in
+     * attachStylesheet() is used instead.
+     *
+     * @returns {void}
+     */
+    function preloadStylesheet() {
+      const url = global.chrome?.runtime?.getURL?.(STYLESHEET_PATH);
+      if (!url || typeof global.fetch !== 'function' || typeof global.CSSStyleSheet !== 'function') return;
+      global.fetch(url)
+        .then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return response.text();
+        })
+        .then((cssText) => {
+          const sheet = new global.CSSStyleSheet();
+          sheet.replaceSync(cssText);
+          preloadedStylesheet = sheet;
+        })
+        .catch(() => {});
+    }
+
+    function markStylesheetSettled() {
+      // Re-attaching the host may fire the link's event again; settle only once.
+      if (stylesheetReady) return;
+      stylesheetReady = true;
+      clearTimeout(stylesheetSettleTimer);
+      stylesheetSettleTimer = undefined;
+      if (!ui) return;
+      ui.backdrop.hidden = false;
+      if (!state.open) return;
+      // Rendered again now that the layout is real, and focused again since
+      // the input could not take focus while hidden.
+      render({ scroll: 'center' });
+      if (view.status !== 'activating') focusInput();
+    }
+
+    /**
+     * Applies the preloaded stylesheet, which takes effect synchronously.
+     *
+     * @param {ShadowRoot} shadow
+     * @returns {boolean} Whether it was applied.
+     */
+    function adoptPreloadedStylesheet(shadow) {
+      if (!preloadedStylesheet || !('adoptedStyleSheets' in shadow)) return false;
+      shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, preloadedStylesheet];
+      markStylesheetSettled();
+      return true;
+    }
 
     /**
      * @param {ShadowRoot} shadow
      * @returns {void}
      */
     function attachStylesheet(shadow) {
+      if (adoptPreloadedStylesheet(shadow)) return;
+
+      // Fallback while the preload is unfinished or unsupported: the backdrop
+      // stays hidden until the link settles, so it never paints unstyled.
       const link = documentRef.createElement('link');
       link.rel = 'stylesheet';
       link.href = global.chrome?.runtime?.getURL?.(STYLESHEET_PATH) || '';
-      const markStylesheetSettled = () => {
-        // Re-attaching the host may fire the event again; settle only once.
-        if (stylesheetReady) return;
-        stylesheetReady = true;
-        if (state.open) render();
-      };
       link.addEventListener('load', markStylesheetSettled);
       link.addEventListener('error', markStylesheetSettled);
+      stylesheetSettleTimer = setTimeout(markStylesheetSettled, STYLESHEET_SETTLE_TIMEOUT_MS);
       shadow.append(link);
     }
 
@@ -166,11 +271,13 @@
         backdrop.addEventListener(type, handleBackdropKey);
       }
       elements.close.addEventListener('click', close);
+      // Keeps focus (and the caret) in the input when the button is clicked.
+      elements.refresh.addEventListener('mousedown', (event) => event.preventDefault());
       elements.refresh.addEventListener('click', () => requestSheets({ force: true }));
       elements.input.addEventListener('input', () => {
         selectionTouched = true;
         state = { ...state, query: ui.input.value, selectedIndex: 0 };
-        render();
+        render({ scroll: 'top' });
       });
       elements.input.addEventListener('keydown', handleKeydown);
       elements.results.addEventListener('click', (event) => {
@@ -181,7 +288,10 @@
     }
 
     function ensureDom() {
-      if (host) {
+      if (host && shadowRoot) {
+        // A preload that finished after the first open replaces a <link>
+        // that has not settled yet.
+        if (!stylesheetReady) adoptPreloadedStylesheet(shadowRoot);
         documentRef.body.append(host);
         return;
       }
@@ -189,16 +299,19 @@
       host = documentRef.createElement('div');
       host.id = 'sheet-finder-overlay-host';
       host.setAttribute('aria-live', 'polite');
-      const shadow = host.attachShadow({ mode: 'open' });
-      attachStylesheet(shadow);
+      shadowRoot = host.attachShadow({ mode: 'open' });
 
       const backdrop = documentRef.createElement('div');
       backdrop.className = 'backdrop';
       backdrop.innerHTML = DIALOG_MARKUP;
-      shadow.append(backdrop);
-
+      // Revealed by markStylesheetSettled(), which attachStylesheet() calls
+      // at once when the preloaded stylesheet can be adopted.
+      backdrop.hidden = true;
       ui = queryUi(backdrop);
       bindUiEvents(ui);
+
+      attachStylesheet(shadowRoot);
+      shadowRoot.append(backdrop);
 
       documentRef.body.append(host);
     }
@@ -236,7 +349,7 @@
           selectionTouched = true;
           const delta = event.key === 'ArrowDown' ? 1 : -1;
           state = stateApi.moveSelection(state, delta, getResults().length);
-          render();
+          render({ scroll: 'nearest' });
           return;
         }
 
@@ -253,24 +366,9 @@
       return searchSheets(state.sheets.map((sheet) => sheet.name), state.query);
     }
 
-    function cancelScheduledScroll() {
-      if (scrollFrameId === undefined) return;
-      global.cancelAnimationFrame(scrollFrameId);
-      scrollFrameId = undefined;
-    }
-
-    /**
-     * @param {Element} element
-     * @returns {void}
-     */
-    function scheduleScrollIntoView(element) {
-      scrollFrameId = global.requestAnimationFrame(() => {
-        scrollFrameId = undefined;
-        element.scrollIntoView({
-          block: 'center',
-          inline: 'nearest',
-        });
-      });
+    /** @returns {string | undefined} */
+    function selectedSheetName() {
+      return getResults()[state.selectedIndex]?.name;
     }
 
     /**
@@ -319,12 +417,64 @@
       // Once a list is shown (visible tabs or a cached list), loading goes on
       // quietly: the count stays, and changes only if the list does.
       if (view.status === 'loading' && !state.sheets.length) return 'シート一覧を読み込み中…';
-      if (view.status === 'activating') return '移動中…';
+      if (activatingShown) return '移動中…';
       return `${resultCount}件のシート`;
     }
 
-    function render() {
-      cancelScheduledScroll();
+    /**
+     * @param {Element | undefined} element
+     * @param {boolean} selected
+     * @returns {void}
+     */
+    function setResultSelected(element, selected) {
+      if (!element) return;
+      element.classList.toggle('is-selected', selected);
+      element.setAttribute('aria-selected', String(selected));
+    }
+
+    /**
+     * Rebuilds the result rows only when the listed sheets (or the current
+     * one) changed; otherwise just moves the selection, so that a background
+     * update with the same list leaves the rows untouched.
+     *
+     * @param {SheetEntry[]} results
+     * @param {number} selectedIndex
+     * @returns {void}
+     */
+    function renderResults(results, selectedIndex) {
+      const currentKey = normalize(state.currentName);
+      const listKey = JSON.stringify([currentKey, ...results.map((result) => result.name)]);
+      if (listKey !== renderedListKey) {
+        ui.results.replaceChildren(
+          ...results.map((result, index) => createResultButton(result, index, currentKey)),
+        );
+        renderedListKey = listKey;
+      } else if (selectedIndex !== renderedSelectedIndex) {
+        setResultSelected(ui.results.children[renderedSelectedIndex], false);
+        setResultSelected(ui.results.children[selectedIndex], true);
+      }
+      renderedSelectedIndex = selectedIndex;
+    }
+
+    /**
+     * @param {ScrollMode} mode
+     * @param {number} selectedIndex
+     * @returns {void}
+     */
+    function scrollResults(mode, selectedIndex) {
+      if (mode === 'none') return;
+      if (mode === 'top') {
+        ui.results.scrollTop = 0;
+        return;
+      }
+      ui.results.children[selectedIndex]?.scrollIntoView({ block: mode, inline: 'nearest' });
+    }
+
+    /**
+     * @param {RenderOptions} [options]
+     * @returns {void}
+     */
+    function render({ scroll = 'none' } = {}) {
       if (!ui) return;
 
       const results = getResults();
@@ -341,20 +491,19 @@
       ui.empty.hidden = results.length !== 0;
       ui.empty.textContent = view.error || (state.sheets.length ? '一致するシートがありません' : 'シート一覧がありません');
 
-      const currentKey = normalize(state.currentName);
-      ui.results.replaceChildren(
-        ...results.map((result, index) => createResultButton(result, index, currentKey)),
-      );
-
-      const selectedElement = ui.results.children[selectedIndex];
-      if (selectedElement && stylesheetReady) scheduleScrollIntoView(selectedElement);
+      renderResults(results, selectedIndex);
+      // Scrolled synchronously, in the same frame as the rows. Without the
+      // stylesheet the layout is meaningless; markStylesheetSettled() renders
+      // again with a scroll.
+      if (stylesheetReady) scrollResults(scroll, selectedIndex);
 
       ui.status.dataset.tone = view.error ? 'error' : 'normal';
       // Skipping an unchanged text keeps the live region from announcing it again.
       const statusText = describeStatus(results.length);
       if (ui.status.textContent !== statusText) ui.status.textContent = statusText;
-      ui.refresh.disabled = isBusy();
-      ui.close.disabled = view.status === 'activating';
+      // Like the status, a quiet load with a list shown leaves the button as is.
+      ui.refresh.disabled = activatingShown || (view.status === 'loading' && !state.sheets.length);
+      ui.close.disabled = activatingShown;
     }
 
     /**
@@ -363,11 +512,15 @@
      * @param {SheetsResponse} response
      * @param {boolean} keepInput Keep the query, and the selection once the
      *   user moved it, rather than starting over.
-     * @returns {void}
+     * @returns {ScrollMode} How to scroll when rendering the new list: only
+     *   when the selected sheet changed, so that a background update keeps
+     *   the list where it is.
      */
     function applySheets(response, keepInput) {
       const sheets = response.sheets || [];
       const names = sheets.map((sheet) => sheet.name);
+      // Undefined on the first list of an open session, which always scrolls.
+      const selectedName = selectedSheetName();
       if (!keepInput || !selectionTouched) {
         // Nothing typed or selected yet: pick the initial selection again, so
         // that a previous sheet missing from a partial list is still chosen.
@@ -375,12 +528,13 @@
         state = stateApi.open(state, sheets, response.currentName, searchSheets(names, ''));
         state = { ...state, query };
         if (!keepInput) selectionTouched = false;
-        return;
+        return selectedSheetName() === selectedName ? 'none' : 'center';
       }
 
-      const selectedName = getResults()[state.selectedIndex]?.name;
       const results = searchSheets(names, state.query);
       state = stateApi.mergeSheets(state, sheets, response.currentName, results, selectedName);
+      // The user's sheet is gone: show its replacement without jumping.
+      return selectedSheetName() === selectedName ? 'none' : 'nearest';
     }
 
     /**
@@ -396,16 +550,16 @@
       const isStale = () => !state.open || token !== requestToken;
       // After the first list of this request, later ones are merged into it.
       let keepInput = preserveInput;
-      view = { error: '', status: 'loading' };
+      setView({ error: '', status: 'loading' });
 
       try {
         const pending = adapter.getSheets({
           force,
           onPartial: (partial) => {
             if (isStale()) return;
-            applySheets(partial, keepInput);
+            const scroll = applySheets(partial, keepInput);
             keepInput = true;
-            render();
+            render({ scroll });
           },
         });
         // Rendered after the adapter had its chance to report the visible tabs
@@ -414,17 +568,17 @@
         render();
         const response = await pending;
         if (isStale()) return;
-        applySheets(response, keepInput);
+        const scroll = applySheets(response, keepInput);
         // A sheet may already be activating from the partial list.
-        if (view.status === 'loading') view = { error: '', status: 'idle' };
-        render();
+        if (view.status === 'loading') setView({ error: '', status: 'idle' });
+        render({ scroll });
         // Opening the "All sheets" menu can move focus into the page.
-        if (view.status !== 'activating') ui.input.focus();
+        if (!isActivating()) focusInput();
       } catch (error) {
-        if (isStale() || view.status === 'activating') return;
-        view = { error: error?.message || LOAD_ERROR_MESSAGE, status: 'error' };
+        if (isStale() || isActivating()) return;
+        setView({ error: error?.message || LOAD_ERROR_MESSAGE, status: 'error' });
         render();
-        ui.input.focus();
+        focusInput();
       }
     }
 
@@ -438,8 +592,15 @@
       if (view.status === 'activating') return;
       const generation = overlayGeneration;
       const isStale = () => !state.open || generation !== overlayGeneration;
-      view = { error: '', status: 'activating' };
-      render();
+      setView({ error: '', status: 'activating' });
+      // Not rendered now: a quick switch closes the overlay before the status
+      // (and the disabled buttons) would show. setView() and close() cancel it.
+      activatingTimer = setTimeout(() => {
+        activatingTimer = undefined;
+        if (isStale() || view.status !== 'activating') return;
+        activatingShown = true;
+        render();
+      }, ACTIVATING_STATUS_DELAY_MS);
 
       try {
         await adapter.activateSheet(name);
@@ -447,7 +608,7 @@
         close();
       } catch (error) {
         if (isStale()) return;
-        view = { error: error?.message || ACTIVATE_ERROR_MESSAGE, status: 'error' };
+        setView({ error: error?.message || ACTIVATE_ERROR_MESSAGE, status: 'error' });
         render();
       }
     }
@@ -461,15 +622,14 @@
       // Renders the loading state, or the list itself when the adapter can
       // answer synchronously (visible tabs) or from its cache.
       requestSheets();
-      ui.input.focus();
+      focusInput();
     }
 
     function close() {
       overlayGeneration += 1;
       requestToken += 1;
-      cancelScheduledScroll();
       state = stateApi.close(state);
-      view = { error: '', status: 'idle' };
+      setView({ error: '', status: 'idle' });
       // Keep the DOM for the next open; only detach it from the page.
       host?.remove();
     }

@@ -11,7 +11,13 @@ class FakeElement {
     this.attributes = new Map();
     this.listeners = new Map();
     this.classes = new Set();
-    this.classList = { add: (name) => this.classes.add(name) };
+    this.classList = {
+      add: (name) => this.classes.add(name),
+      toggle: (name, force) => {
+        if (force) this.classes.add(name);
+        else this.classes.delete(name);
+      },
+    };
     this.dataset = {};
     this.scrollIntoViewCalls = [];
     this.value = '';
@@ -43,6 +49,8 @@ class FakeElement {
   attachShadow() {
     const shadow = new FakeElement('shadow-root', this.ownerDocument);
     shadow.parentElement = this;
+    shadow.adoptedStyleSheets = [];
+    this.ownerDocument.shadowRoot = shadow;
     return shadow;
   }
   addEventListener(type, listener) { this.listeners.set(type, listener); }
@@ -63,7 +71,8 @@ class FakeElement {
     }
     return event;
   }
-  focus() {
+  focus(options) {
+    this.focusOptions = options;
     this.ownerDocument.activeElement = this;
   }
   querySelector(selector) { return this.dialogElements?.[selector] || null; }
@@ -103,9 +112,26 @@ class FakeElement {
 
 function createDocument(stylesheetLoadsImmediately) {
   let nextAnimationFrameId = 1;
+  let nextTimerId = 1;
   const documentRef = {
     activeElement: null,
     animationFrameCallbacks: new Map(),
+    // Manual fake timers: callbacks run only through runTimers().
+    timers: new Map(),
+    setTimeout(callback, delay) {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      this.timers.set(id, { callback, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      this.timers.delete(id);
+    },
+    runTimers() {
+      const timers = [...this.timers.values()];
+      this.timers.clear();
+      for (const { callback } of timers) callback();
+    },
     body: {
       append(element) {
         this.child = element;
@@ -157,14 +183,17 @@ function createDocument(stylesheetLoadsImmediately) {
   return documentRef;
 }
 
-function loadController(documentRef, adapter) {
+function loadController(documentRef, adapter, extraContext = {}) {
   const context = {
     cancelAnimationFrame: (id) => documentRef.cancelAnimationFrame(id),
     chrome: { runtime: { getURL: () => '' } },
+    clearTimeout: (id) => documentRef.clearTimeout(id),
     document: documentRef,
     Element: FakeElement,
     HTMLElement: FakeElement,
     requestAnimationFrame: (callback) => documentRef.queueAnimationFrame(callback),
+    setTimeout: (callback, delay) => documentRef.setTimeout(callback, delay),
+    ...extraContext,
   };
   context.globalThis = context;
   for (const path of ['../src/search-content.js', '../src/overlay-state.js', '../src/overlay.js']) {
@@ -187,13 +216,13 @@ function findResultByName(documentRef, name) {
     .find((result) => result.dataset.name === name);
 }
 
-function assertScrollCalls(documentRef, expectedElements) {
+function assertScrollCalls(documentRef, expectedElements, block = 'center') {
   assert.equal(documentRef.scrollIntoViewCalls.length, expectedElements.length);
   for (const [index, expectedElement] of expectedElements.entries()) {
     const call = documentRef.scrollIntoViewCalls[index];
     assert.equal(call.element, expectedElement);
     assert.deepEqual(JSON.parse(JSON.stringify(call.options)), {
-      block: 'center',
+      block,
       inline: 'nearest',
     });
     assert.equal(call.wasAttached, true);
@@ -293,9 +322,8 @@ test('should center the selected row rather than the current row when opening a 
 
   controller.open();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(documentRef.scrollIntoViewCalls.length, 0);
-  documentRef.flushAnimationFrames();
 
+  // Scrolled synchronously with the render, without waiting for a frame.
   const selected = findResultByName(documentRef, 'シート21');
   const current = findResultByName(documentRef, 'シート1');
   assert.equal(selected.classes.has('is-selected'), true);
@@ -316,13 +344,12 @@ test('should keep keyboard navigation in the search input when moving selection 
   const input = documentRef.dialogElements.input;
 
   input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
-  documentRef.flushAnimationFrames();
 
   const selected = findResultByName(documentRef, 'シート2');
   assert.equal(selected.classes.has('is-selected'), true);
   assert.equal(documentRef.activeElement, input);
   assert.equal(documentRef.scrollIntoViewCalls.length, 1);
-  assertScrollCalls(documentRef, [selected]);
+  assertScrollCalls(documentRef, [selected], 'nearest');
 });
 
 test('should scroll the last row into view when ArrowUp wraps from the first row', async () => {
@@ -338,12 +365,11 @@ test('should scroll the last row into view when ArrowUp wraps from the first row
     key: 'ArrowUp',
     preventDefault() {},
   });
-  documentRef.flushAnimationFrames();
 
   const selected = findResultByName(documentRef, 'シート3');
   assert.equal(selected.classes.has('is-selected'), true);
   assert.equal(documentRef.scrollIntoViewCalls.length, 1);
-  assertScrollCalls(documentRef, [selected]);
+  assertScrollCalls(documentRef, [selected], 'nearest');
 });
 
 test('should scroll the first row into view when ArrowDown wraps from the last row', async () => {
@@ -359,15 +385,14 @@ test('should scroll the first row into view when ArrowDown wraps from the last r
     key: 'ArrowDown',
     preventDefault() {},
   });
-  documentRef.flushAnimationFrames();
 
   const selected = findResultByName(documentRef, 'シート1');
   assert.equal(selected.classes.has('is-selected'), true);
   assert.equal(documentRef.scrollIntoViewCalls.length, 1);
-  assertScrollCalls(documentRef, [selected]);
+  assertScrollCalls(documentRef, [selected], 'nearest');
 });
 
-test('should scroll the selected match into view when search results change', async () => {
+test('should scroll the results back to the top when typing selects the first match', async () => {
   const documentRef = createDocument(true);
   const controller = loadController(documentRef, {
     getSheets: async () => ({ sheets: createSheets(30), currentName: 'シート1' }),
@@ -376,16 +401,17 @@ test('should scroll the selected match into view when search results change', as
   await flushAsyncWork(documentRef);
   documentRef.scrollIntoViewCalls.length = 0;
   const input = documentRef.dialogElements.input;
+  const results = documentRef.dialogElements['.results'];
+  results.scrollTop = 240;
 
   input.value = 'シート21';
   input.dispatch('input');
-  documentRef.flushAnimationFrames();
 
   const selected = findResultByName(documentRef, 'シート21');
-  assert.equal(documentRef.dialogElements['.results'].children.length, 1);
+  assert.equal(results.children.length, 1);
   assert.equal(selected.classes.has('is-selected'), true);
-  assert.equal(documentRef.scrollIntoViewCalls.length, 1);
-  assertScrollCalls(documentRef, [selected]);
+  assert.equal(results.scrollTop, 0);
+  assert.equal(documentRef.scrollIntoViewCalls.length, 0);
 });
 
 test('should scroll the replacement selection into view after refreshing the sheet list', async () => {
@@ -418,7 +444,7 @@ test('should scroll the replacement selection into view after refreshing the she
   assertScrollCalls(documentRef, [selected]);
 });
 
-test('should scroll only the latest selected row after consecutive renders', async () => {
+test('should scroll each arrow move just enough, without centering', async () => {
   const documentRef = createDocument(true);
   const controller = loadController(documentRef, {
     getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
@@ -428,14 +454,13 @@ test('should scroll only the latest selected row after consecutive renders', asy
   documentRef.scrollIntoViewCalls.length = 0;
   const input = documentRef.dialogElements.input;
 
-  input.value = 'シート1';
-  input.dispatch('input');
-  input.value = 'シート2';
-  input.dispatch('input');
-  documentRef.flushAnimationFrames();
+  input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+  input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
 
-  const selected = findResultByName(documentRef, 'シート2');
-  assertScrollCalls(documentRef, [selected]);
+  assertScrollCalls(documentRef, [
+    findResultByName(documentRef, 'シート2'),
+    findResultByName(documentRef, 'シート3'),
+  ], 'nearest');
 });
 
 test('should wait for the shared stylesheet across reopening and then scroll the latest selection', async () => {
@@ -539,7 +564,7 @@ test('should isolate the latest refresh render when the response is deferred', a
   assertScrollCalls(documentRef, [selected]);
 });
 
-test('should preserve the selected row and isolate scrolling when refreshing fails', async () => {
+test('should preserve the selected row without scrolling when refreshing fails', async () => {
   const documentRef = createDocument(true);
   const refreshResponse = createDeferred();
   let requestCount = 0;
@@ -562,15 +587,15 @@ test('should preserve the selected row and isolate scrolling when refreshing fai
   documentRef.dialogElements['.refresh'].dispatch('click');
   refreshResponse.reject(new Error('一覧取得失敗'));
   await new Promise((resolve) => setImmediate(resolve));
-  documentRef.flushAnimationFrames();
 
   const selected = findResultByName(documentRef, 'シート2');
   assert.equal(selected.classes.has('is-selected'), true);
   assert.equal(documentRef.dialogElements['.status'].textContent, '一覧取得失敗');
-  assertScrollCalls(documentRef, [selected]);
+  // The list did not move, so neither does its scroll position.
+  assertScrollCalls(documentRef, []);
 });
 
-test('should preserve the selected row and isolate scrolling when activation fails', async () => {
+test('should preserve the selected row without scrolling again when activation fails', async () => {
   const documentRef = createDocument(true);
   const activation = createDeferred();
   const controller = loadController(documentRef, {
@@ -591,13 +616,13 @@ test('should preserve the selected row and isolate scrolling when activation fai
   });
   activation.reject(new Error('移動失敗'));
   await new Promise((resolve) => setImmediate(resolve));
-  documentRef.flushAnimationFrames();
 
   const selected = findResultByName(documentRef, 'シート2');
   assert.equal(controller.isOpen(), true);
   assert.equal(selected.classes.has('is-selected'), true);
   assert.equal(documentRef.dialogElements['.status'].textContent, '移動失敗');
-  assertScrollCalls(documentRef, [selected]);
+  // Only the ArrowDown scrolled; the error render leaves the list in place.
+  assertScrollCalls(documentRef, [selected], 'nearest');
 });
 
 test('should ignore the UI refresh while a successful activation is pending', async () => {
@@ -626,6 +651,7 @@ test('should ignore the UI refresh while a successful activation is pending', as
   });
   documentRef.dialogElements['.refresh'].dispatch('click');
   await flushAsyncWork(documentRef);
+  documentRef.runTimers(); // The activating status shows once activation is slow.
   const statusAfterRefresh = documentRef.dialogElements['.status'].textContent;
   const selected = findResultByName(documentRef, '選択シート');
   documentRef.dialogElements['.results'].dispatch('click', { target: selected });
@@ -660,6 +686,7 @@ test('should ignore the public refresh while a failed activation is pending', as
   documentRef.dialogElements['.results'].dispatch('click', { target: selected });
   controller.refresh();
   await flushAsyncWork(documentRef);
+  documentRef.runTimers(); // The activating status shows once activation is slow.
   const statusAfterRefresh = documentRef.dialogElements['.status'].textContent;
   documentRef.dialogElements.input.dispatch('keydown', {
     key: 'Enter',
@@ -807,7 +834,7 @@ test('should ignore a stale failed click activation after closing and reopening'
   assert.equal(documentRef.scrollIntoViewCalls.length, 0);
 });
 
-test('should cancel a pending scroll when closing and reopening', async () => {
+test('should not scroll for a response that arrives after closing and reopening', async () => {
   const documentRef = createDocument(true);
   const responses = [
     { sheets: [{ name: '閉じる前のシート' }], currentName: '閉じる前のシート' },
@@ -819,11 +846,9 @@ test('should cancel a pending scroll when closing and reopening', async () => {
   });
 
   controller.open();
-  await new Promise((resolve) => setImmediate(resolve));
   controller.close();
   controller.open();
   await new Promise((resolve) => setImmediate(resolve));
-  documentRef.flushAnimationFrames();
 
   const selected = findResultByName(documentRef, '再表示後のシート');
   assertScrollCalls(documentRef, [selected]);
@@ -1132,6 +1157,7 @@ test('should not let the complete list overwrite a pending activation status', a
   documentRef.dialogElements.input.dispatch('keydown', {
     key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {},
   });
+  documentRef.runTimers();
   complete.resolve({ sheets: [{ name: 'A' }, { name: 'B' }, { name: 'C' }], currentName: 'A' });
   await flushAsyncWork(documentRef);
 
@@ -1356,4 +1382,366 @@ test('should leave Enter and Space on the overlay buttons to their native click'
   assert.equal(controller.isOpen(), false);
   assert.deepEqual(calls.activated, []);
   assert.deepEqual(pageEvents, []);
+});
+
+test('should keep the refresh button enabled while loading quietly with a list shown', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({ sheets: [{ name: 'A' }], currentName: 'A' });
+  const controller = loadController(documentRef, adapter);
+
+  controller.open();
+
+  assert.equal(documentRef.dialogElements['.status'].textContent, '1件のシート');
+  assert.equal(documentRef.dialogElements['.refresh'].disabled, false);
+  complete.resolve({ sheets: [{ name: 'A' }], currentName: 'A' });
+  await flushAsyncWork(documentRef);
+  assert.equal(documentRef.dialogElements['.refresh'].disabled, false);
+});
+
+test('should disable the refresh button while loading with nothing shown', async () => {
+  const documentRef = createDocument(true);
+  const pending = createDeferred();
+  const controller = loadController(documentRef, { getSheets: () => pending.promise });
+
+  controller.open();
+  assert.equal(documentRef.dialogElements['.refresh'].disabled, true);
+
+  pending.resolve({ sheets: [{ name: 'A' }], currentName: 'A' });
+  await flushAsyncWork(documentRef);
+  assert.equal(documentRef.dialogElements['.refresh'].disabled, false);
+});
+
+test('should keep focus in the input when the refresh button is pressed', async () => {
+  const documentRef = createDocument(true);
+  const { controller } = await openWithSheets(documentRef);
+
+  const event = documentRef.dialogElements['.refresh'].dispatch('mousedown');
+
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(controller.isOpen(), true);
+});
+
+test('should focus the input without scrolling the page', async () => {
+  const documentRef = createDocument(true);
+  await openWithSheets(documentRef);
+
+  const input = documentRef.dialogElements.input;
+  assert.equal(documentRef.activeElement, input);
+  assert.deepEqual(JSON.parse(JSON.stringify(input.focusOptions)), { preventScroll: true });
+});
+
+test('should show the activating status only once activation takes a while', async () => {
+  const documentRef = createDocument(true);
+  const activation = createDeferred();
+  const activatedNames = [];
+  const controller = loadController(documentRef, {
+    activateSheet: (name) => {
+      activatedNames.push(name);
+      return activation.promise;
+    },
+    getSheets: async () => ({ sheets: createSheets(2), currentName: 'シート1' }),
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const { input } = documentRef.dialogElements;
+  const status = documentRef.dialogElements['.status'];
+  const refresh = documentRef.dialogElements['.refresh'];
+  const close = documentRef.dialogElements['.close'];
+  status.textWrites.length = 0;
+  const enter = { key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {} };
+
+  input.dispatch('keydown', enter);
+
+  // Nothing changes synchronously.
+  assert.deepEqual(status.textWrites, []);
+  assert.equal(refresh.disabled, false);
+  assert.equal(close.disabled, false);
+  assert.equal(documentRef.timers.size, 1);
+  assert.equal([...documentRef.timers.values()][0].delay, 150);
+
+  // A second Enter while activating is still ignored.
+  input.dispatch('keydown', enter);
+  assert.deepEqual(activatedNames, ['シート1']);
+
+  documentRef.runTimers();
+  assert.equal(status.textContent, '移動中…');
+  assert.equal(refresh.disabled, true);
+  assert.equal(close.disabled, true);
+
+  activation.resolve();
+  await flushAsyncWork(documentRef);
+  assert.equal(controller.isOpen(), false);
+});
+
+test('should close without ever showing the activating status when activation is quick', async () => {
+  const documentRef = createDocument(true);
+  const controller = loadController(documentRef, {
+    activateSheet: async () => {},
+    getSheets: async () => ({ sheets: createSheets(2), currentName: 'シート1' }),
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const status = documentRef.dialogElements['.status'];
+  status.textWrites.length = 0;
+
+  documentRef.dialogElements.input.dispatch('keydown', {
+    key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {},
+  });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(controller.isOpen(), false);
+  // close() cancelled the delayed render.
+  assert.equal(documentRef.timers.size, 0);
+  assert.deepEqual(status.textWrites, []);
+});
+
+test('should show an activation error immediately and cancel the delayed status', async () => {
+  const documentRef = createDocument(true);
+  const activation = createDeferred();
+  const controller = loadController(documentRef, {
+    activateSheet: () => activation.promise,
+    getSheets: async () => ({ sheets: createSheets(2), currentName: 'シート1' }),
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const status = documentRef.dialogElements['.status'];
+
+  documentRef.dialogElements.input.dispatch('keydown', {
+    key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {},
+  });
+  activation.reject(new Error('移動失敗'));
+  await flushAsyncWork(documentRef);
+
+  assert.equal(status.textContent, '移動失敗');
+  assert.equal(documentRef.timers.size, 0);
+  assert.equal(documentRef.dialogElements['.refresh'].disabled, false);
+  assert.equal(controller.isOpen(), true);
+});
+
+test('should leave the result rows untouched when an automatic refresh brings the same list', async () => {
+  const documentRef = createDocument(true);
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(30), currentName: 'シート1' }),
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const input = documentRef.dialogElements.input;
+  input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+  const rowsBefore = [...documentRef.dialogElements['.results'].children];
+  documentRef.scrollIntoViewCalls.length = 0;
+
+  await controller.refresh({ preserveInput: true });
+  await flushAsyncWork(documentRef);
+
+  const rowsAfter = documentRef.dialogElements['.results'].children;
+  assert.equal(rowsAfter.length, rowsBefore.length);
+  for (const [index, row] of rowsBefore.entries()) assert.equal(rowsAfter[index], row);
+  assert.equal(selectedName(documentRef), 'シート2');
+  // No snap-back to the selection.
+  assert.equal(documentRef.scrollIntoViewCalls.length, 0);
+});
+
+test('should not scroll when the complete list keeps the untouched selection', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({
+    sheets: createSheets(20),
+    currentName: 'シート15',
+  });
+  const controller = loadController(documentRef, adapter);
+  controller.open();
+  const selected = findResultByName(documentRef, 'シート15');
+  assertScrollCalls(documentRef, [selected]);
+  documentRef.scrollIntoViewCalls.length = 0;
+
+  complete.resolve({ sheets: [...createSheets(20), { name: '非表示' }], currentName: 'シート15' });
+  await flushAsyncWork(documentRef);
+
+  assert.equal(selectedName(documentRef), 'シート15');
+  assert.equal(documentRef.scrollIntoViewCalls.length, 0);
+});
+
+test('should center a new untouched selection that only the complete list allows', async () => {
+  const documentRef = createDocument(true);
+  const { adapter, complete } = createTwoPhaseAdapter({
+    sheets: [{ name: '現在' }, { name: 'その他' }],
+    currentName: '現在',
+  });
+  const controller = loadController(documentRef, adapter);
+  controller.observeCurrentSheet('前回');
+  controller.observeCurrentSheet('現在');
+  controller.open();
+  documentRef.scrollIntoViewCalls.length = 0;
+
+  complete.resolve({
+    sheets: [{ name: '現在' }, { name: 'その他' }, { name: '前回' }],
+    currentName: '現在',
+  });
+  await flushAsyncWork(documentRef);
+
+  assertScrollCalls(documentRef, [findResultByName(documentRef, '前回')]);
+});
+
+test('should move the selection between existing rows without rebuilding them', async () => {
+  const documentRef = createDocument(true);
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const rows = [...documentRef.dialogElements['.results'].children];
+
+  documentRef.dialogElements.input.dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+
+  assert.deepEqual([...documentRef.dialogElements['.results'].children], rows);
+  assert.equal(rows[0].classes.has('is-selected'), false);
+  assert.equal(rows[0].attributes.get('aria-selected'), 'false');
+  assert.equal(rows[1].classes.has('is-selected'), true);
+  assert.equal(rows[1].attributes.get('aria-selected'), 'true');
+});
+
+const findBackdrop = (documentRef) =>
+  documentRef.shadowRoot.children.find((child) => child.tagName === 'div');
+
+test('should keep the backdrop hidden until the fallback stylesheet settles', async () => {
+  const documentRef = createDocument(false);
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(30), currentName: 'シート21' }),
+  });
+
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const backdrop = findBackdrop(documentRef);
+  assert.equal(documentRef.stylesheets.length, 1);
+  assert.equal(backdrop.hidden, true);
+  assert.equal(documentRef.scrollIntoViewCalls.length, 0);
+  documentRef.activeElement = null; // A hidden input cannot really take focus.
+
+  documentRef.loadStylesheet();
+
+  assert.equal(backdrop.hidden, false);
+  assertScrollCalls(documentRef, [findResultByName(documentRef, 'シート21')]);
+  assert.equal(documentRef.activeElement, documentRef.dialogElements.input);
+});
+
+test('should reveal the backdrop on reopening when the fallback stylesheet settled while closed', async () => {
+  const documentRef = createDocument(false);
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
+  });
+
+  controller.open();
+  controller.close();
+  documentRef.loadStylesheet();
+  controller.open();
+  await flushAsyncWork(documentRef);
+
+  assert.equal(findBackdrop(documentRef).hidden, false);
+  assertScrollCalls(documentRef, [findResultByName(documentRef, 'シート1')]);
+});
+
+test('should reveal the overlay unstyled if the fallback stylesheet never settles', async () => {
+  const documentRef = createDocument(false);
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const backdrop = findBackdrop(documentRef);
+  assert.equal(backdrop.hidden, true);
+  assert.deepEqual([...documentRef.timers.values()].map((timer) => timer.delay), [1000]);
+
+  documentRef.runTimers();
+
+  assert.equal(backdrop.hidden, false);
+  assert.equal(controller.isOpen(), true);
+});
+
+function createStylesheetContext() {
+  const fetches = [];
+  class FakeCSSStyleSheet {
+    replaceSync(text) { this.cssText = text; }
+  }
+  return {
+    fetches,
+    context: {
+      chrome: { runtime: { getURL: (path) => `chrome-extension://test/${path}` } },
+      CSSStyleSheet: FakeCSSStyleSheet,
+      fetch: (url) => {
+        const response = createDeferred();
+        fetches.push({ url, response });
+        return response.promise;
+      },
+    },
+  };
+}
+
+const cssResponse = { ok: true, text: async () => '.backdrop { display: grid; }' };
+
+test('should adopt the preloaded stylesheet synchronously on the first open', async () => {
+  const documentRef = createDocument(false);
+  const { context, fetches } = createStylesheetContext();
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(30), currentName: 'シート21' }),
+  }, context);
+
+  // Fetched when the controller is created, long before the first open.
+  assert.deepEqual(fetches.map((request) => request.url), ['chrome-extension://test/src/overlay.css']);
+  fetches[0].response.resolve(cssResponse);
+  await flushAsyncWork(documentRef);
+
+  controller.open();
+  await flushAsyncWork(documentRef);
+
+  const { shadowRoot } = documentRef;
+  assert.equal(shadowRoot.adoptedStyleSheets.length, 1);
+  assert.equal(shadowRoot.adoptedStyleSheets[0].cssText, '.backdrop { display: grid; }');
+  assert.equal(documentRef.stylesheets.length, 0);
+  assert.equal(findBackdrop(documentRef).hidden, false);
+  assert.equal(documentRef.timers.size, 0);
+  assertScrollCalls(documentRef, [findResultByName(documentRef, 'シート21')]);
+});
+
+test('should fall back to the link while the preload is unfinished, then adopt it on reopening', async () => {
+  const documentRef = createDocument(false);
+  const { context, fetches } = createStylesheetContext();
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
+  }, context);
+
+  controller.open();
+  await flushAsyncWork(documentRef);
+  const backdrop = findBackdrop(documentRef);
+  assert.equal(documentRef.stylesheets.length, 1);
+  assert.equal(backdrop.hidden, true);
+  controller.close();
+
+  fetches[0].response.resolve(cssResponse);
+  await flushAsyncWork(documentRef);
+  controller.open();
+  await flushAsyncWork(documentRef);
+
+  const selected = findResultByName(documentRef, 'シート1');
+  assert.equal(documentRef.shadowRoot.adoptedStyleSheets.length, 1);
+  assert.equal(backdrop.hidden, false);
+  assertScrollCalls(documentRef, [selected]);
+  // A late load event from the link no longer re-renders.
+  documentRef.loadStylesheet();
+  assertScrollCalls(documentRef, [selected]);
+});
+
+test('should fall back to the link when the preload fails', async () => {
+  const documentRef = createDocument(true);
+  const { context, fetches } = createStylesheetContext();
+  const controller = loadController(documentRef, {
+    getSheets: async () => ({ sheets: createSheets(3), currentName: 'シート1' }),
+  }, context);
+  fetches[0].response.resolve({ ok: false, status: 404, text: async () => '' });
+  await flushAsyncWork(documentRef);
+
+  controller.open();
+  await flushAsyncWork(documentRef);
+
+  assert.equal(documentRef.shadowRoot.adoptedStyleSheets.length, 0);
+  assert.equal(documentRef.stylesheets.length, 1);
+  assert.equal(findBackdrop(documentRef).hidden, false);
 });
