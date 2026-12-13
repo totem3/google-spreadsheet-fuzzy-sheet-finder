@@ -157,6 +157,14 @@
       backdrop.addEventListener('click', (event) => {
         if (event.target === backdrop) close();
       });
+      // Keyboard events are composed, so without this they would bubble out
+      // of the shadow root to Sheets' document-level shortcut handlers (which
+      // see only the host element and e.g. select all cells on Cmd+A). Only
+      // propagation is stopped; the default action is kept so native text
+      // editing in the input still works.
+      for (const type of ['keydown', 'keyup', 'keypress']) {
+        backdrop.addEventListener(type, handleBackdropKey);
+      }
       elements.close.addEventListener('click', close);
       elements.refresh.addEventListener('click', () => requestSheets({ force: true }));
       elements.input.addEventListener('input', () => {
@@ -193,6 +201,22 @@
       bindUiEvents(ui);
 
       documentRef.body.append(host);
+    }
+
+    /**
+     * Keeps every key event inside the overlay and lets Escape close it when
+     * focus is on a button (the input handles its own keys in handleKeydown).
+     * Enter/Space on the buttons keep their native click behavior.
+     *
+     * @param {KeyboardEvent} event
+     * @returns {void}
+     */
+    function handleBackdropKey(event) {
+      event.stopPropagation();
+      if (event.type !== 'keydown' || event.key !== 'Escape') return;
+      if (event.target === ui?.input) return;
+      event.preventDefault();
+      close();
     }
 
     /**

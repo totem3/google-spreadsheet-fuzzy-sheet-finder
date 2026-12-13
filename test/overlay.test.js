@@ -46,7 +46,23 @@ class FakeElement {
     return shadow;
   }
   addEventListener(type, listener) { this.listeners.set(type, listener); }
-  dispatch(type, event = {}) { this.listeners.get(type)?.({ target: this, ...event }); }
+  // Bubbles through parentElement (input -> backdrop -> shadow root -> host)
+  // and records stopPropagation/preventDefault unless the caller overrides them.
+  dispatch(type, init = {}) {
+    const event = {
+      type,
+      target: this,
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      ...init,
+    };
+    for (let element = this; element && !event.propagationStopped; element = element.parentElement) {
+      element.listeners?.get(type)?.(event);
+    }
+    return event;
+  }
   focus() {
     this.ownerDocument.activeElement = this;
   }
@@ -1202,4 +1218,142 @@ test('should close the overlay with Escape after automatic scrolling', async () 
   });
 
   assert.equal(controller.isOpen(), false);
+});
+
+async function openWithSheets(documentRef) {
+  const calls = { activated: [], getSheets: 0 };
+  const controller = loadController(documentRef, {
+    activateSheet: async (name) => { calls.activated.push(name); },
+    getSheets: async () => {
+      calls.getSheets += 1;
+      return { sheets: [{ name: '売上' }, { name: '経費' }], currentName: '売上' };
+    },
+  });
+  controller.open();
+  await flushAsyncWork(documentRef);
+  // Stands in for Sheets' page-level shortcut handlers: the host is what the
+  // page sees as the target of events retargeted out of the shadow root.
+  const pageEvents = [];
+  const host = documentRef.body.child;
+  for (const type of ['keydown', 'keyup', 'keypress']) {
+    host.addEventListener(type, (event) => pageEvents.push(`${type}:${event.key}`));
+  }
+  return { calls, controller, pageEvents };
+}
+
+test('should keep Cmd+A inside the input without preventing native select all', async () => {
+  const documentRef = createDocument(true);
+  const { controller, pageEvents } = await openWithSheets(documentRef);
+  const input = documentRef.dialogElements.input;
+
+  const event = input.dispatch('keydown', { key: 'a', metaKey: true });
+
+  assert.equal(event.propagationStopped, true);
+  assert.equal(event.defaultPrevented, false);
+  assert.deepEqual(pageEvents, []);
+  assert.equal(controller.isOpen(), true);
+});
+
+test('should keep Ctrl/Cmd editing shortcuts inside the overlay without preventing them', async () => {
+  const documentRef = createDocument(true);
+  const { pageEvents } = await openWithSheets(documentRef);
+  const input = documentRef.dialogElements.input;
+
+  for (const key of ['a', 'c', 'v', 'x', 'z']) {
+    for (const modifier of [{ metaKey: true }, { ctrlKey: true }]) {
+      const event = input.dispatch('keydown', { key, ...modifier });
+      assert.equal(event.propagationStopped, true, key);
+      assert.equal(event.defaultPrevented, false, key);
+    }
+  }
+  assert.deepEqual(pageEvents, []);
+});
+
+test('should stop keyup and keypress from reaching the page', async () => {
+  const documentRef = createDocument(true);
+  const { pageEvents } = await openWithSheets(documentRef);
+  const input = documentRef.dialogElements.input;
+
+  for (const type of ['keyup', 'keypress']) {
+    const event = input.dispatch(type, { key: 'a', metaKey: true });
+    assert.equal(event.propagationStopped, true, type);
+    assert.equal(event.defaultPrevented, false, type);
+  }
+  const buttonEvent = documentRef.dialogElements['.refresh'].dispatch('keyup', { key: 'Enter' });
+  assert.equal(buttonEvent.propagationStopped, true);
+  assert.deepEqual(pageEvents, []);
+});
+
+test('should keep Arrow, Enter, and Escape handling in the input while containing them', async () => {
+  const documentRef = createDocument(true);
+  const { calls, controller, pageEvents } = await openWithSheets(documentRef);
+  const input = documentRef.dialogElements.input;
+
+  const down = input.dispatch('keydown', { key: 'ArrowDown' });
+  assert.equal(down.defaultPrevented, true);
+  assert.equal(down.propagationStopped, true);
+  assert.equal(selectedName(documentRef), '経費');
+  const up = input.dispatch('keydown', { key: 'ArrowUp' });
+  assert.equal(up.defaultPrevented, true);
+  assert.equal(selectedName(documentRef), '売上');
+
+  const composing = input.dispatch('keydown', { key: 'Enter', isComposing: true, keyCode: 229 });
+  assert.equal(composing.defaultPrevented, false);
+  assert.equal(composing.propagationStopped, true);
+  assert.deepEqual(calls.activated, []);
+
+  const enter = input.dispatch('keydown', { key: 'Enter', isComposing: false, keyCode: 13 });
+  assert.equal(enter.defaultPrevented, true);
+  assert.deepEqual(calls.activated, ['売上']);
+
+  const escape = input.dispatch('keydown', { key: 'Escape' });
+  assert.equal(escape.defaultPrevented, true);
+  assert.equal(escape.propagationStopped, true);
+  assert.equal(controller.isOpen(), false);
+  assert.deepEqual(pageEvents, []);
+});
+
+test('should close with Escape when focus is on the refresh or close button', async () => {
+  for (const selector of ['.refresh', '.close']) {
+    const documentRef = createDocument(true);
+    const { calls, controller, pageEvents } = await openWithSheets(documentRef);
+
+    const event = documentRef.dialogElements[selector].dispatch('keydown', { key: 'Escape' });
+
+    assert.equal(event.propagationStopped, true, selector);
+    assert.equal(event.defaultPrevented, true, selector);
+    assert.equal(controller.isOpen(), false, selector);
+    assert.deepEqual(calls.activated, [], selector);
+    assert.deepEqual(pageEvents, [], selector);
+  }
+});
+
+test('should leave Enter and Space on the overlay buttons to their native click', async () => {
+  const documentRef = createDocument(true);
+  const { calls, controller, pageEvents } = await openWithSheets(documentRef);
+  const refresh = documentRef.dialogElements['.refresh'];
+  const sheetReadsBefore = calls.getSheets;
+
+  for (const [key, keyCode] of [['Enter', 13], [' ', 32]]) {
+    const event = refresh.dispatch('keydown', { key, isComposing: false, keyCode });
+    assert.equal(event.propagationStopped, true, key);
+    assert.equal(event.defaultPrevented, false, key);
+  }
+  assert.deepEqual(calls.activated, []);
+  assert.equal(controller.isOpen(), true);
+
+  // The browser turns the un-prevented Enter/Space into a click.
+  refresh.dispatch('click');
+  await flushAsyncWork(documentRef);
+  assert.equal(calls.getSheets, sheetReadsBefore + 1);
+  assert.deepEqual(calls.activated, []);
+
+  const close = documentRef.dialogElements['.close'];
+  const closeEnter = close.dispatch('keydown', { key: 'Enter', isComposing: false, keyCode: 13 });
+  assert.equal(closeEnter.defaultPrevented, false);
+  assert.equal(controller.isOpen(), true);
+  close.dispatch('click');
+  assert.equal(controller.isOpen(), false);
+  assert.deepEqual(calls.activated, []);
+  assert.deepEqual(pageEvents, []);
 });
