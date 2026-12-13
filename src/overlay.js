@@ -157,6 +157,14 @@
       backdrop.addEventListener('click', (event) => {
         if (event.target === backdrop) close();
       });
+      // Keyboard events are composed, so without this they would bubble out
+      // of the shadow root to Sheets' document-level shortcut handlers (which
+      // see only the host element and e.g. select all cells on Cmd+A). Only
+      // propagation is stopped; the default action is kept so native text
+      // editing in the input still works.
+      for (const type of ['keydown', 'keyup', 'keypress']) {
+        backdrop.addEventListener(type, handleBackdropKey);
+      }
       elements.close.addEventListener('click', close);
       elements.refresh.addEventListener('click', () => requestSheets({ force: true }));
       elements.input.addEventListener('input', () => {
@@ -193,6 +201,22 @@
       bindUiEvents(ui);
 
       documentRef.body.append(host);
+    }
+
+    /**
+     * Keeps every key event inside the overlay and lets Escape close it when
+     * focus is on a button (the input handles its own keys in handleKeydown).
+     * Enter/Space on the buttons keep their native click behavior.
+     *
+     * @param {KeyboardEvent} event
+     * @returns {void}
+     */
+    function handleBackdropKey(event) {
+      event.stopPropagation();
+      if (event.type !== 'keydown' || event.key !== 'Escape') return;
+      if (event.target === ui?.input) return;
+      event.preventDefault();
+      close();
     }
 
     /**
@@ -292,7 +316,9 @@
      */
     function describeStatus(resultCount) {
       if (view.error) return view.error;
-      if (view.status === 'loading') return 'シート一覧を読み込み中…';
+      // Once a list is shown (visible tabs or a cached list), loading goes on
+      // quietly: the count stays, and changes only if the list does.
+      if (view.status === 'loading' && !state.sheets.length) return 'シート一覧を読み込み中…';
       if (view.status === 'activating') return '移動中…';
       return `${resultCount}件のシート`;
     }
@@ -324,7 +350,9 @@
       if (selectedElement && stylesheetReady) scheduleScrollIntoView(selectedElement);
 
       ui.status.dataset.tone = view.error ? 'error' : 'normal';
-      ui.status.textContent = describeStatus(results.length);
+      // Skipping an unchanged text keeps the live region from announcing it again.
+      const statusText = describeStatus(results.length);
+      if (ui.status.textContent !== statusText) ui.status.textContent = statusText;
       ui.refresh.disabled = isBusy();
       ui.close.disabled = view.status === 'activating';
     }
@@ -369,10 +397,9 @@
       // After the first list of this request, later ones are merged into it.
       let keepInput = preserveInput;
       view = { error: '', status: 'loading' };
-      render();
 
       try {
-        const response = await adapter.getSheets({
+        const pending = adapter.getSheets({
           force,
           onPartial: (partial) => {
             if (isStale()) return;
@@ -381,6 +408,11 @@
             render();
           },
         });
+        // Rendered after the adapter had its chance to report the visible tabs
+        // synchronously, so the loading status is not written just to be
+        // replaced by the list in the same task.
+        render();
+        const response = await pending;
         if (isStale()) return;
         applySheets(response, keepInput);
         // A sheet may already be activating from the partial list.

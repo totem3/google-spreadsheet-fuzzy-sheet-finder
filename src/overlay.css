@@ -14,7 +14,7 @@
   display: grid;
   place-items: start center;
   padding: 12vh 20px 40px;
-  background: rgb(32 33 36 / 32%);
+  background: rgb(32 33 36 / 12%);
   pointer-events: auto;
 }
 
@@ -26,7 +26,6 @@
   background: #fff;
   box-shadow: 0 12px 32px rgb(60 64 67 / 24%);
   color: #202124;
-  animation: sheet-finder-in 120ms ease-out;
 }
 
 .search-row {
@@ -161,15 +160,6 @@ input::placeholder { color: #80868b; }
   color: #5f6368;
   font-size: 13px;
   text-align: center;
-}
-
-@keyframes sheet-finder-in {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dialog { animation: none; }
 }
 
 @media (max-width: 480px) {
